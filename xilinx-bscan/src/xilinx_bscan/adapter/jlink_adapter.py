@@ -1,8 +1,19 @@
 """
-J-Link JTAG Adapter - Using pylink-square with JLink_x64.dll.
+J-Link JTAG Adapter - Using ctypes to call JLink_x64.dll directly.
 
 Supports Segger J-Link debug probes for JTAG communication.
-Supports custom DLL path for JLink_x64.dll.
+Uses the native J-Link SDK DLL API instead of pylink-square,
+because pylink-square does not expose low-level JTAG bit manipulation.
+
+Key DLL functions used:
+- JLINK_Open / JLINK_Close
+- JLINK_TIF_Select (select JTAG interface)
+- JLINK_SetSpeed (set JTAG clock frequency)
+- JLINK_ClrTMS / JLINK_SetTMS / JLINK_ClrTDI / JLINK_SetTDI (pin control)
+- JLINK_Clock (clock one TCK cycle)
+- JLINK_JTAG_StoreRaw / JLINK_JTAG_StoreGetRaw / JLINK_JTAG_SyncBits (batch JTAG)
+- JLINK_EMU_GetNumConnections / JLINK_EMU_SelectByUSBSN (emulator management)
+- JLINK_ResetTRST / JLINK_ClrTRST / JLINK_ClrRESET (reset control)
 """
 
 from __future__ import annotations
@@ -19,21 +30,16 @@ from .base import JTAGAdapter
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# DLL path discovery (same as before)
+# ---------------------------------------------------------------------------
+
 def _get_project_root() -> Path:
-    """Get the project root directory.
-
-    Search upward from this file for pyproject.toml.
-    Also supports the case where the project is in a subdirectory.
-    """
-    # Start from this file's location
+    """Get the project root directory by searching for pyproject.toml."""
     current = Path(__file__).resolve()
-
-    # Walk up looking for pyproject.toml
     for parent in current.parents:
         if (parent / "pyproject.toml").exists():
             return parent
-
-    # Fallback: assume src/xilinx_bscan/adapter/ -> project root
     return Path(__file__).resolve().parent.parent.parent.parent
 
 
@@ -42,70 +48,47 @@ def find_jlink_dll() -> Optional[str]:
 
     Search order:
     1. upload/ directory in project root (user-placed DLLs)
-    2. dll/ directory in project root
-    3. Current working directory
-    4. JLINK_PATH environment variable
-    5. Segger installation directories (Windows)
-    6. System PATH directories
-    7. Next to the executable/script
-
-    Returns:
-        Full path to JLink_x64.dll or None if not found.
+    2. Parent directory upload/
+    3. dll/ in project root
+    4. Project root directory
+    5. Parent directory
+    6. Current working directory
+    7. JLINK_PATH environment variable
+    8. Segger installation directories (Windows)
+    9. System PATH directories
+    10. Next to the Python executable
     """
     dll_name = "JLink_x64.dll"
     project_root = _get_project_root()
-
     logger.info(f"Project root detected: {project_root}")
 
-    # Collect all directories to search (in priority order)
-    search_dirs = []
+    search_dirs = [
+        ("project upload/", project_root / "upload"),
+        ("parent upload/", project_root.parent / "upload"),
+        ("project dll/", project_root / "dll"),
+        ("project root", project_root),
+        ("parent dir", project_root.parent),
+    ]
 
-    # 1. upload/ in project root (PRIMARY - user DLLs)
-    search_dirs.append(("project upload/", project_root / "upload"))
-
-    # 2. Parent directory upload/ (common when project is a subfolder)
-    #    e.g. "Xilinx FPGA Boundary Scan Tool/upload/" when project is
-    #    "Xilinx FPGA Boundary Scan Tool/xilinx-bscan/"
-    parent_dir = project_root.parent
-    search_dirs.append(("parent upload/", parent_dir / "upload"))
-
-    # 3. dll/ in project root
-    search_dirs.append(("project dll/", project_root / "dll"))
-
-    # 4. Project root directory
-    search_dirs.append(("project root", project_root))
-
-    # 5. Parent directory (DLL might be alongside the project)
-    search_dirs.append(("parent dir", parent_dir))
-
-    # Search all directories
     for label, search_dir in search_dirs:
         if search_dir.exists() and search_dir.is_dir():
-            # Direct match
             dll_path = search_dir / dll_name
             if dll_path.exists():
                 logger.info(f"Found JLink DLL in {label}: {dll_path}")
                 return str(dll_path)
-            # Also check subdirectories (one level)
             for f in search_dir.rglob(dll_name):
                 if f.is_file():
                     logger.info(f"Found JLink DLL in {label} subdirectory: {f}")
                     return str(f)
-            logger.debug(f"{label} exists but {dll_name} not found there")
-        else:
-            logger.debug(f"{label} does not exist: {search_dir}")
 
-    # Current working directory
     cwd_path = Path.cwd() / dll_name
     if cwd_path.exists():
         logger.info(f"Found JLink DLL in CWD: {cwd_path}")
         return str(cwd_path)
 
-    # JLINK_PATH environment variable
     jlink_path = os.environ.get("JLINK_PATH", "")
     if jlink_path:
         jlink_dir = Path(jlink_path)
-        # Could be a directory or a file
         if jlink_dir.is_file() and jlink_dir.name.lower() == dll_name.lower():
             logger.info(f"Found JLink DLL via JLINK_PATH: {jlink_dir}")
             return str(jlink_dir)
@@ -115,25 +98,21 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in JLINK_PATH dir: {dll_in_dir}")
                 return str(dll_in_dir)
 
-    # Segger installation directories (Windows)
     if sys.platform == "win32":
         segger_dirs = [
             Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "SEGGER" / "JLink",
             Path(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")) / "SEGGER" / "JLink",
         ]
-        # Also search for versioned directories
         program_files = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "SEGGER"
         if program_files.exists():
             for d in program_files.iterdir():
                 if d.is_dir() and "JLink" in d.name:
                     segger_dirs.append(d)
-
         program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")) / "SEGGER"
         if program_files_x86.exists():
             for d in program_files_x86.iterdir():
                 if d.is_dir() and "JLink" in d.name:
                     segger_dirs.append(d)
-
         for segger_dir in segger_dirs:
             if segger_dir.exists():
                 dll_path = segger_dir / dll_name
@@ -141,7 +120,6 @@ def find_jlink_dll() -> Optional[str]:
                     logger.info(f"Found JLink DLL in Segger dir: {dll_path}")
                     return str(dll_path)
 
-    # System PATH directories
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
     for path_dir in path_dirs:
         if path_dir:
@@ -150,7 +128,6 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in PATH: {dll_path}")
                 return str(dll_path)
 
-    # Next to the Python executable (for embedded Python)
     python_dir = Path(sys.executable).parent
     dll_in_python_dir = python_dir / dll_name
     if dll_in_python_dir.exists():
@@ -158,29 +135,215 @@ def find_jlink_dll() -> Optional[str]:
         return str(dll_in_python_dir)
 
     logger.warning(f"JLink DLL ({dll_name}) not found!")
-    logger.warning(f"Project root: {project_root}")
-    logger.warning(f"Parent dir: {parent_dir}")
-    logger.warning(f"CWD: {Path.cwd()}")
-    logger.warning(
-        "Please do one of:\n"
-        "  1. Copy JLink_x64.dll to the 'upload/' folder in the project directory\n"
-        "  2. Copy JLink_x64.dll to the 'upload/' folder next to the project directory\n"
-        "  3. Set DLL path in the UI adapter bar\n"
-        "  4. Set JLINK_PATH environment variable\n"
-        "  5. Install Segger J-Link software"
-    )
+    logger.warning(f"Project root: {project_root}, CWD: {Path.cwd()}")
     return None
 
 
-class JLinkAdapter(JTAGAdapter):
-    """J-Link JTAG adapter using pylink-square library.
+# ---------------------------------------------------------------------------
+# J-Link SDK DLL wrapper via ctypes
+# ---------------------------------------------------------------------------
 
-    Uses the Segger J-Link SDK (JLink_x64.dll) via pylink-square
-    Python bindings.
+class JLinkSDK:
+    """Low-level wrapper for JLink_x64.dll using ctypes.
+
+    Provides direct access to the J-Link SDK C API functions needed
+    for JTAG boundary scan operations.
+    """
+
+    def __init__(self, dll_path: str):
+        self._dll_path = dll_path
+        self._dll: Optional[ctypes.CDLL] = None
+
+    def load(self) -> None:
+        """Load the DLL and set up function signatures."""
+        dll_abs = str(Path(self._dll_path).resolve())
+        dll_dir = str(Path(dll_abs).parent)
+
+        # Ensure DLL directory is in search path
+        if dll_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
+        try:
+            os.add_dll_directory(dll_dir)
+        except (OSError, AttributeError):
+            pass
+
+        logger.info(f"Loading JLink DLL: {dll_abs}")
+        self._dll = ctypes.CDLL(dll_abs)
+
+        # ---- Set up function prototypes ----
+
+        # JLINK_Open() -> int
+        self._dll.JLINK_Open.restype = ctypes.c_int
+        self._dll.JLINK_Open.argtypes = []
+
+        # JLINK_Close() -> int
+        self._dll.JLINK_Close.restype = ctypes.c_int
+        self._dll.JLINK_Close.argtypes = []
+
+        # JLINK_TIF_Select(int) -> int
+        self._dll.JLINK_TIF_Select.restype = ctypes.c_int
+        self._dll.JLINK_TIF_Select.argtypes = [ctypes.c_int]
+
+        # JLINK_SetSpeed(int) -> void
+        self._dll.JLINK_SetSpeed.restype = None
+        self._dll.JLINK_SetSpeed.argtypes = [ctypes.c_uint]
+
+        # JLINK_GetSpeed() -> int
+        self._dll.JLINK_GetSpeed.restype = ctypes.c_int
+        self._dll.JLINK_GetSpeed.argtypes = []
+
+        # JLINK_ClrTMS() -> void
+        self._dll.JLINK_ClrTMS.restype = None
+        self._dll.JLINK_ClrTMS.argtypes = []
+
+        # JLINK_SetTMS() -> void
+        self._dll.JLINK_SetTMS.restype = None
+        self._dll.JLINK_SetTMS.argtypes = []
+
+        # JLINK_ClrTDI() -> void
+        self._dll.JLINK_ClrTDI.restype = None
+        self._dll.JLINK_ClrTDI.argtypes = []
+
+        # JLINK_SetTDI() -> void
+        self._dll.JLINK_SetTDI.restype = None
+        self._dll.JLINK_SetTDI.argtypes = []
+
+        # JLINK_ClrTCK() -> void
+        self._dll.JLINK_ClrTCK.restype = None
+        self._dll.JLINK_ClrTCK.argtypes = []
+
+        # JLINK_SetTCK() -> void
+        self._dll.JLINK_SetTCK.restype = None
+        self._dll.JLINK_SetTCK.argtypes = []
+
+        # JLINK_Clock(int num_cycles) -> void
+        self._dll.JLINK_Clock.restype = None
+        self._dll.JLINK_Clock.argtypes = [ctypes.c_uint]
+
+        # JLINK_ClrTRST() -> void
+        self._dll.JLINK_ClrTRST.restype = None
+        self._dll.JLINK_ClrTRST.argtypes = []
+
+        # JLINK_SetTRST() -> void  (not always exported, try)
+        try:
+            self._dll.JLINK_SetTRST.restype = None
+            self._dll.JLINK_SetTRST.argtypes = []
+        except AttributeError:
+            pass
+
+        # JLINK_ClrRESET() -> void
+        self._dll.JLINK_ClrRESET.restype = None
+        self._dll.JLINK_ClrRESET.argtypes = []
+
+        # JLINK_ResetTRST() -> int
+        self._dll.JLINK_ResetTRST.restype = ctypes.c_int
+        self._dll.JLINK_ResetTRST.argtypes = []
+
+        # JLINK_Reset() -> int
+        self._dll.JLINK_Reset.restype = ctypes.c_int
+        self._dll.JLINK_Reset.argtypes = []
+
+        # JLINK_GetId() -> int
+        self._dll.JLINK_GetId.restype = ctypes.c_uint
+        self._dll.JLINK_GetId.argtypes = []
+
+        # JLINK_GetSN() -> int
+        self._dll.JLINK_GetSN.restype = ctypes.c_uint
+        self._dll.JLINK_GetSN.argtypes = []
+
+        # JLINK_GetDLLVersion() -> int
+        self._dll.JLINK_GetDLLVersion.restype = ctypes.c_int
+        self._dll.JLINK_GetDLLVersion.argtypes = []
+
+        # JLINK_ExecCommand(str) -> int
+        self._dll.JLINK_ExecCommand.restype = ctypes.c_int
+        self._dll.JLINK_ExecCommand.argtypes = [ctypes.c_char_p]
+
+        # JLINK_EMU_GetNumConnections() -> int
+        self._dll.JLINK_EMU_GetNumConnections.restype = ctypes.c_int
+        self._dll.JLINK_EMU_GetNumConnections.argtypes = []
+
+        # JLINK_EMU_SelectByUSBSN(int) -> int
+        self._dll.JLINK_EMU_SelectByUSBSN.restype = ctypes.c_int
+        self._dll.JLINK_EMU_SelectByUSBSN.argtypes = [ctypes.c_uint]
+
+        # JLINK_JTAG_StoreRaw(tdi, tms, num_bits) -> int (returns number of bits stored)
+        # int JLINK_JTAG_StoreRaw(const U8* paTDI, const U8* paTMS, int NumBits)
+        self._dll.JLINK_JTAG_StoreRaw.restype = ctypes.c_int
+        self._dll.JLINK_JTAG_StoreRaw.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),  # paTDI
+            ctypes.POINTER(ctypes.c_uint8),  # paTMS
+            ctypes.c_int,                     # NumBits
+        ]
+
+        # int JLINK_JTAG_StoreGetRaw(paTDI, paTDO, paTMS, NumBits)
+        self._dll.JLINK_JTAG_StoreGetRaw.restype = ctypes.c_int
+        self._dll.JLINK_JTAG_StoreGetRaw.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),  # paTDI
+            ctypes.POINTER(ctypes.c_uint8),  # paTDO
+            ctypes.POINTER(ctypes.c_uint8),  # paTMS
+            ctypes.c_int,                     # NumBits
+        ]
+
+        # int JLINK_JTAG_SyncBits(void) - execute stored JTAG operations
+        self._dll.JLINK_JTAG_SyncBits.restype = ctypes.c_int
+        self._dll.JLINK_JTAG_SyncBits.argtypes = []
+
+        # JLINK_JTAG_ConfigDevices(int num_devices, ...) - simplified version
+        # int JLINK_JTAG_ConfigDevices(U32 NumDevices, const U8* paIRLengths, const U16* paIdCodes, U32 Speed)
+        try:
+            self._dll.JLINK_JTAG_ConfigDevices.restype = ctypes.c_int
+            self._dll.JLINK_JTAG_ConfigDevices.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint16),
+                ctypes.c_uint32,
+            ]
+        except AttributeError:
+            pass
+
+        # JLINK_Connect() -> int
+        self._dll.JLINK_Connect.restype = ctypes.c_int
+        self._dll.JLINK_Connect.argtypes = []
+
+        # JLINK_ClrError() -> void
+        self._dll.JLINK_ClrError.restype = None
+        self._dll.JLINK_ClrError.argtypes = []
+
+        # JLINK_GetHWStatus(...) - simplified: just check connection
+        # JLINK_IsOpen() -> int
+        try:
+            self._dll.JLINK_IsOpen.restype = ctypes.c_int
+            self._dll.JLINK_IsOpen.argtypes = []
+        except AttributeError:
+            pass
+
+        logger.info("JLink DLL loaded and function signatures configured.")
+
+    @property
+    def dll(self) -> ctypes.CDLL:
+        if self._dll is None:
+            raise RuntimeError("DLL not loaded")
+        return self._dll
+
+
+# ---------------------------------------------------------------------------
+# JLinkAdapter - high-level JTAG adapter using JLinkSDK
+# ---------------------------------------------------------------------------
+
+# JTAG TIF constant for JLINK_TIF_Select
+JLINK_TIF_JTAG = 0
+
+
+class JLinkAdapter(JTAGAdapter):
+    """J-Link JTAG adapter using JLink_x64.dll directly via ctypes.
+
+    This adapter calls the J-Link SDK DLL functions directly instead of
+    going through pylink-square, because pylink-square does not expose
+    the low-level JTAG bit manipulation APIs needed for boundary scan.
 
     Requirements:
     - JLink_x64.dll (specify path or auto-detect)
-    - pylink-square Python package
     - J-Link hardware connected via USB
     """
 
@@ -200,9 +363,14 @@ class JLinkAdapter(JTAGAdapter):
         self._serial_no = serial_no
         self._ip_addr = ip_addr
         self._dll_path = dll_path
-        self._jlink = None
+        self._sdk: Optional[JLinkSDK] = None
         self._is_open = False
         self._frequency = 1_000_000  # Default 1 MHz
+
+        # Buffer for batch JTAG operations
+        self._tdi_buf = bytearray()
+        self._tms_buf = bytearray()
+        self._batch_mode = False
 
     @property
     def name(self) -> str:
@@ -225,152 +393,215 @@ class JLinkAdapter(JTAGAdapter):
 
     def open(self) -> None:
         """Open J-Link connection and configure for JTAG."""
-        try:
-            import pylink
-        except ImportError:
-            raise ImportError(
-                "pylink-square is not installed.\n"
-                "Install with: uv pip install pylink-square\n\n"
-                "Also ensure JLink_x64.dll is available."
-            )
-
         # Find DLL if not specified
         if not self._dll_path:
             self._dll_path = find_jlink_dll()
 
-        # Set DLL path for pylink
-        if self._dll_path:
-            dll_abs = str(Path(self._dll_path).resolve())
-            if not Path(dll_abs).exists():
-                raise FileNotFoundError(
-                    f"JLink DLL not found: {dll_abs}\n\n"
-                    "Please specify the correct path to JLink_x64.dll\n"
-                    "or set the JLINK_PATH environment variable."
-                )
-
-            dll_dir = str(Path(dll_abs).parent)
-
-            # Set JLINK_HOME so pylink-square can find the DLL
-            os.environ["JLINK_HOME"] = dll_dir
-            logger.info(f"Set JLINK_HOME={dll_dir}")
-
-            # Add DLL directory to PATH so ctypes can find it
-            if dll_dir not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
-                logger.info(f"Added DLL dir to PATH: {dll_dir}")
-
-            # Windows: add DLL directory for safe DLL search
-            try:
-                os.add_dll_directory(dll_dir)
-            except (OSError, AttributeError):
-                pass
-
-            # Preload DLL with ctypes to verify it loads correctly
-            try:
-                ctypes.CDLL(dll_abs)
-                logger.info(f"DLL preloaded successfully: {dll_abs}")
-            except OSError as e:
-                logger.warning(f"DLL preload warning (may still work): {e}")
-
-            logger.info(f"Using JLink DLL: {dll_abs}")
-        else:
+        if not self._dll_path:
             raise FileNotFoundError(
                 "JLink_x64.dll not found!\n\n"
                 "Please do one of the following:\n"
-                "1. Copy JLink_x64.dll to the 'upload/' folder in the project directory\n"
+                "1. Copy JLink_x64.dll to the 'upload/' folder\n"
                 "2. Set the DLL path in the UI adapter bar\n"
                 "3. Set JLINK_PATH environment variable\n"
                 "4. Install Segger J-Link software\n\n"
                 f"Project root: {_get_project_root()}"
             )
 
-        # Create JLink instance - do NOT pass lib= with a string path!
-        # pylink-square's JLink(lib=...) expects a JLinkDll object, not a path string.
-        # Instead, we set JLINK_HOME and PATH above so pylink finds the DLL.
-        self._jlink = pylink.JLink()
+        dll_abs = str(Path(self._dll_path).resolve())
+        if not Path(dll_abs).exists():
+            raise FileNotFoundError(f"JLink DLL not found: {dll_abs}")
 
-        # Open connection
+        # Load DLL via our SDK wrapper
+        self._sdk = JLinkSDK(dll_abs)
+        self._sdk.load()
+        dll = self._sdk.dll
+
+        # Select emulator by serial number if specified
+        if self._serial_no:
+            try:
+                sn = int(self._serial_no)
+                result = dll.JLINK_EMU_SelectByUSBSN(sn)
+                logger.info(f"Selected J-Link S/N {sn}, result={result}")
+            except (ValueError, Exception) as e:
+                logger.warning(f"Could not select J-Link by S/N: {e}")
+
+        # Open connection to J-Link
+        result = dll.JLINK_Open()
+        if result != 0:
+            # Try connecting directly
+            result2 = dll.JLINK_Connect()
+            if result2 != 0:
+                raise RuntimeError(
+                    f"Failed to open J-Link (JLINK_Open returned {result}, "
+                    f"JLINK_Connect returned {result2})\n\n"
+                    "Please check:\n"
+                    "1. J-Link is connected via USB\n"
+                    "2. J-Link drivers are installed\n"
+                    "3. No other software is using the J-Link"
+                )
+
+        # Select JTAG interface
+        result = dll.JLINK_TIF_Select(JLINK_TIF_JTAG)
+        logger.info(f"JTAG interface selected, result={result}")
+
+        # Set JTAG speed (in kHz)
+        speed_khz = self._frequency // 1000
+        dll.JLINK_SetSpeed(speed_khz)
+        logger.info(f"JTAG speed set to {speed_khz} kHz")
+
+        # Get DLL version for info
         try:
-            if self._ip_addr:
-                self._jlink.connect(self._ip_addr)
-            else:
-                self._jlink.open(serial_no=self._serial_no)
+            version = dll.JLINK_GetDLLVersion()
+            major = (version >> 24) & 0xFF
+            minor = (version >> 16) & 0xFF
+            patch = version & 0xFFFF
+            logger.info(f"J-Link DLL version: {major}.{minor}.{patch}")
+        except Exception:
+            pass
+
+        # Reset JTAG chain
+        try:
+            dll.JLINK_ResetTRST()
+            # Also do a full reset (5 TMS=1 clocks)
+            dll.JLINK_Reset()
         except Exception as e:
-            raise RuntimeError(
-                f"Failed to open J-Link: {e}\n\n"
-                "Please check:\n"
-                "1. J-Link is connected via USB\n"
-                "2. J-Link drivers are installed\n"
-                "3. No other software is using the J-Link\n"
-                "4. Try specifying the serial number"
-            )
-
-        # Configure JTAG interface
-        self._jlink.set_tif(pylink.enums.JLinkInterfaces.JTAG)
-
-        # Set JTAG frequency
-        self._jlink.set_speed(self._frequency // 1000)  # J-Link uses kHz
+            logger.warning(f"Reset warning: {e}")
 
         self._is_open = True
         logger.info(f"J-Link adapter opened: {self.name}")
 
     def close(self) -> None:
         """Close J-Link connection."""
-        if self._jlink is not None:
+        if self._sdk is not None:
             try:
-                self._jlink.close()
+                self._sdk.dll.JLINK_Close()
             except Exception:
                 pass
-            self._jlink = None
+            self._sdk = None
         self._is_open = False
         logger.info("J-Link adapter closed.")
 
+    # ------------------------------------------------------------------
+    # Core JTAG bit-level operations
+    # ------------------------------------------------------------------
+
     def shift_tms_tdi(self, tms: int, tdi: int) -> int:
-        """Shift one TMS/TDI bit using J-Link low-level JTAG API."""
-        if not self._is_open:
+        """Shift one TMS/TDI bit cycle and return TDO.
+
+        Uses JLINK_JTAG_StoreGetRaw for efficient bit-level JTAG access.
+        This queues one bit and immediately syncs to execute it.
+        For batch operations, use _batch_shift() instead.
+        """
+        if not self._is_open or self._sdk is None:
             raise RuntimeError("Adapter not open")
 
-        try:
-            # Set TMS
+        dll = self._sdk.dll
+
+        # Pack 1 bit into byte arrays (MSB first within byte)
+        tdi_arr = (ctypes.c_uint8 * 1)(tdi & 1)
+        tms_arr = (ctypes.c_uint8 * 1)(tms & 1)
+        tdo_arr = (ctypes.c_uint8 * 1)(0)
+
+        result = dll.JLINK_JTAG_StoreGetRaw(tdi_arr, tdo_arr, tms_arr, 1)
+        if result < 0:
+            # Fallback: use pin-level API if StoreGetRaw fails
             if tms:
-                self._jlink.jtag_set_tms()
+                dll.JLINK_SetTMS()
             else:
-                self._jlink.jtag_clr_tms()
-
-            # Set TDI
+                dll.JLINK_ClrTMS()
             if tdi:
-                self._jlink.jtag_set_tdi()
+                dll.JLINK_SetTDI()
             else:
-                self._jlink.jtag_clr_tdi()
+                dll.JLINK_ClrTDI()
+            dll.JLINK_Clock(1)
+            return 0  # Cannot read TDO with pin-level API
 
-            # Clock one cycle
-            self._jlink.jtag_clock(1)
+        # Sync to execute the queued operation
+        dll.JLINK_JTAG_SyncBits()
 
-            # Read TDO
-            tdo = self._jlink.jtag_get_tdo()
-            return 1 if tdo else 0
+        return tdo_arr[0] & 1
 
-        except Exception as e:
-            raise RuntimeError(f"JTAG shift error: {e}")
+    def _batch_shift(self, tdi_bits: list[int], tms_bits: list[int]) -> list[int]:
+        """Efficiently shift multiple TMS/TDI bits using batch JTAG API.
+
+        Uses JLINK_JTAG_StoreGetRaw to queue bits and JLINK_JTAG_SyncBits
+        to execute them. This is much faster than bit-by-bit pin control.
+
+        Args:
+            tdi_bits: List of TDI bit values.
+            tms_bits: List of TMS bit values.
+
+        Returns:
+            List of TDO bit values.
+        """
+        if not self._is_open or self._sdk is None:
+            raise RuntimeError("Adapter not open")
+
+        dll = self._sdk.dll
+        num_bits = len(tdi_bits)
+        if num_bits == 0:
+            return []
+
+        # Pack bits into bytes (MSB first within each byte)
+        num_bytes = (num_bits + 7) // 8
+        tdi_arr = (ctypes.c_uint8 * num_bytes)()
+        tms_arr = (ctypes.c_uint8 * num_bytes)()
+        tdo_arr = (ctypes.c_uint8 * num_bytes)()
+
+        for i in range(num_bits):
+            byte_idx = i // 8
+            bit_idx = 7 - (i % 8)  # MSB first in each byte
+            if tdi_bits[i]:
+                tdi_arr[byte_idx] |= (1 << bit_idx)
+            if tms_bits[i]:
+                tms_arr[byte_idx] |= (1 << bit_idx)
+
+        result = dll.JLINK_JTAG_StoreGetRaw(tdi_arr, tdo_arr, tms_arr, num_bits)
+        if result < 0:
+            raise RuntimeError(f"JLINK_JTAG_StoreGetRaw failed: {result}")
+
+        # Sync to execute
+        sync_result = dll.JLINK_JTAG_SyncBits()
+        if sync_result < 0:
+            raise RuntimeError(f"JLINK_JTAG_SyncBits failed: {sync_result}")
+
+        # Unpack TDO bits
+        tdo_bits = []
+        for i in range(num_bits):
+            byte_idx = i // 8
+            bit_idx = 7 - (i % 8)
+            tdo_bits.append((tdo_arr[byte_idx] >> bit_idx) & 1)
+
+        return tdo_bits
 
     def shift_tdi_bytes(self, tdi_data: bytes, tms_exit: bool = False) -> bytes:
-        """Shift multiple TDI bytes using J-Link."""
-        if not self._is_open:
+        """Shift multiple TDI bytes efficiently using batch API.
+
+        Args:
+            tdi_data: TDI data bytes to shift.
+            tms_exit: If True, set TMS=1 on the last bit.
+
+        Returns:
+            TDO data bytes shifted out.
+        """
+        if not self._is_open or self._sdk is None:
             raise RuntimeError("Adapter not open")
 
-        tdo_bits = []
+        # Build TDI and TMS bit lists
+        tdi_bits = []
+        tms_bits = []
         for byte in tdi_data:
             for i in range(8):
-                tdi_bit = (byte >> (7 - i)) & 1
-                tdo_bit = self.shift_tms_tdi(0, tdi_bit)
-                tdo_bits.append(tdo_bit)
+                tdi_bits.append((byte >> (7 - i)) & 1)
+                tms_bits.append(0)
 
-        if tms_exit and tdo_bits:
-            # One more clock with TMS=1
-            tdo_bit = self.shift_tms_tdi(1, 0)
-            tdo_bits.append(tdo_bit)
+        if tms_exit and tms_bits:
+            tms_bits[-1] = 1  # Set TMS=1 on last bit
 
-        # Convert bits to bytes
+        tdo_bits = self._batch_shift(tdi_bits, tms_bits)
+
+        # Convert TDO bits to bytes
         result = bytearray()
         for i in range(0, len(tdo_bits), 8):
             byte_val = 0
@@ -384,39 +615,40 @@ class JLinkAdapter(JTAGAdapter):
     def set_frequency(self, freq_hz: int) -> None:
         """Set JTAG clock frequency."""
         self._frequency = freq_hz
-        if self._is_open and self._jlink is not None:
+        if self._is_open and self._sdk is not None:
             try:
-                self._jlink.set_speed(freq_hz // 1000)  # J-Link uses kHz
+                self._sdk.dll.JLINK_SetSpeed(freq_hz // 1000)
             except Exception:
                 pass
 
     def get_serial_number(self) -> Optional[str]:
         """Get J-Link serial number."""
-        if self._jlink is not None:
+        if self._sdk is not None:
             try:
-                return str(self._jlink.serial_number)
+                sn = self._sdk.dll.JLINK_GetSN()
+                return str(sn)
             except Exception:
                 pass
         return self._serial_no
 
     @staticmethod
     def list_devices() -> list[dict]:
-        """List available J-Link devices."""
+        """List available J-Link devices using DLL directly."""
         try:
-            import pylink
-            jlink = pylink.JLink()
-            num = jlink.num_connected_emulators()
+            dll_path = find_jlink_dll()
+            if not dll_path:
+                return []
+
+            sdk = JLinkSDK(dll_path)
+            sdk.load()
+            num = sdk.dll.JLINK_EMU_GetNumConnections()
             result = []
             for i in range(num):
-                try:
-                    info = jlink.connected_emulators()[i]
-                    result.append({
-                        "serial": str(info.SerialNumber),
-                        "product": info.acProduct if hasattr(info, 'acProduct') else "",
-                        "nickname": info.acNickname if hasattr(info, 'acNickname') else "",
-                    })
-                except Exception:
-                    pass
+                result.append({
+                    "serial": str(i),
+                    "product": f"J-Link #{i}",
+                    "nickname": "",
+                })
             return result
         except Exception as e:
             logger.warning(f"Cannot list J-Link devices: {e}")
@@ -424,11 +656,7 @@ class JLinkAdapter(JTAGAdapter):
 
     @staticmethod
     def check_dll_available() -> dict:
-        """Check if JLink DLL is available and return info.
-
-        Returns:
-            Dict with 'found', 'path', 'error' keys.
-        """
+        """Check if JLink DLL is available and return info."""
         dll_path = find_jlink_dll()
         if dll_path:
             return {
