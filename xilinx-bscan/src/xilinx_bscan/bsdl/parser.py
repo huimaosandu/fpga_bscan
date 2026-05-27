@@ -4,6 +4,10 @@ BSDL File Parser - Parses IEEE 1149.1 BSDL files.
 Supports parsing of BSDL files for Xilinx and other JTAG-compliant
 devices. Extracts all information needed for boundary scan operations
 including instructions, boundary register definition, and pin mappings.
+
+Correctly handles VHDL multi-line string concatenation with & operator,
+which is used extensively in BSDL files for long attribute values like
+BOUNDARY_REGISTER and INSTRUCTION_OPCODE.
 """
 
 from __future__ import annotations
@@ -23,6 +27,14 @@ class BSDLParser:
 
     Parses BSDL files and produces a BSDLModel with all the
     boundary scan information needed for JTAG operations.
+
+    Key design: BSDL attributes use VHDL string concatenation (&)
+    to span multiple lines, e.g.:
+        "line1," &
+        "line2," &
+        "line3";
+    This parser correctly handles such multi-line strings by extracting
+    all quoted string fragments and concatenating them.
     """
 
     def __init__(self):
@@ -113,6 +125,52 @@ class BSDLParser:
 
         return model
 
+    # ------------------------------------------------------------------
+    # Helper: extract multi-line VHDL string attribute
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_vhdl_string(content: str, attr_pattern: str) -> str:
+        """Extract a VHDL string attribute value, handling multi-line concatenation.
+
+        BSDL files use VHDL string concatenation with & to span long
+        attribute values across multiple lines:
+            attribute FOO of X : entity is
+                "part1," &
+                "part2," &
+                "part3";
+
+        This method:
+        1. Finds the attribute text from the keyword to the terminating ';'
+        2. Extracts all quoted string fragments ("...")
+        3. Concatenates them into a single string
+
+        Args:
+            content: BSDL content (with comments already removed).
+            attr_pattern: Regex pattern to match the attribute header,
+                          e.g. r'attribute\\s+INSTRUCTION_OPCODE\\s+of\\s+\\w+\\s*:\\s*entity\\s+is\\s*'
+
+        Returns:
+            Concatenated string content, or empty string if not found.
+        """
+        # Find from the attribute header to the terminating semicolon
+        pattern = attr_pattern + r'(.*?)\s*;'
+        m = re.search(pattern, content, re.IGNORECASE | re.DOTALL)
+        if not m:
+            return ""
+
+        attr_text = m.group(1)
+
+        # Extract all string literal contents between double quotes
+        fragments = re.findall(r'"([^"]*)"', attr_text)
+
+        # Concatenate all fragments
+        return ''.join(fragments)
+
+    # ------------------------------------------------------------------
+    # Individual attribute parsers
+    # ------------------------------------------------------------------
+
     @staticmethod
     def _parse_entity_name(content: str) -> str:
         """Parse entity name from BSDL."""
@@ -169,31 +227,27 @@ class BSDLParser:
 
         return ports
 
-    @staticmethod
-    def _parse_pin_map(content: str) -> list[PinMapping]:
+    def _parse_pin_map(self, content: str) -> list[PinMapping]:
         """Parse PIN_MAP_STRING for pin assignments."""
         mappings = []
 
-        # Find PIN_MAP_STRING constant
-        m = re.search(
-            r'constant\s+\w+\s*:\s*PIN_MAP_STRING\s*:=\s*"(.*?)"\s*;',
-            content, re.IGNORECASE | re.DOTALL
+        pin_str = self._extract_vhdl_string(
+            content,
+            r'constant\s+\w+\s*:\s*PIN_MAP_STRING\s*:=\s*'
         )
-        if not m:
+        if not pin_str:
             return mappings
-
-        pin_str = m.group(1)
 
         # Split by comma-space followed by a port name pattern
         entries = re.split(r',\s*(?=[A-Za-z])', pin_str)
 
         for entry in entries:
-            entry = entry.strip()
+            entry = entry.strip().rstrip(',')
             # Pattern: PORT_NAME:PIN1 or PORT_NAME:(PIN1,PIN2,...)
             pm = re.match(r'(\w+)\s*:\s*(.*)', entry)
             if pm:
                 port_name = pm.group(1)
-                pins_str = pm.group(2).strip()
+                pins_str = pm.group(2).strip().rstrip(',')
                 if pins_str.startswith('(') and pins_str.endswith(')'):
                     pins_str = pins_str[1:-1]
                 pins = [p.strip() for p in pins_str.split(',')]
@@ -224,25 +278,21 @@ class BSDLParser:
         )
         return int(m.group(1)) if m else 0
 
-    @staticmethod
-    def _parse_instruction_opcodes(content: str) -> dict[str, str]:
+    def _parse_instruction_opcodes(self, content: str) -> dict[str, str]:
         """Parse INSTRUCTION_OPCODE attribute.
 
         Returns dict mapping instruction name to binary opcode string.
         """
         instructions = {}
 
-        m = re.search(
-            r'attribute\s+INSTRUCTION_OPCODE\s+of\s+\w+\s*:\s*entity\s+is\s*"([^"]+)"',
-            content, re.IGNORECASE
+        opcode_str = self._extract_vhdl_string(
+            content,
+            r'attribute\s+INSTRUCTION_OPCODE\s+of\s+\w+\s*:\s*entity\s+is\s*'
         )
-        if not m:
+        if not opcode_str:
             return instructions
 
-        opcode_str = m.group(1)
-
-        # Split by comma-quote sequences
-        # Pattern: "NAME (BINARY),"
+        # Pattern: NAME (BINARY)
         entries = re.findall(r'(\w+)\s*\(([01X]+)\)', opcode_str)
 
         for name, opcode in entries:
@@ -250,30 +300,23 @@ class BSDLParser:
 
         return instructions
 
-    @staticmethod
-    def _parse_idcode_register(content: str) -> str:
+    def _parse_idcode_register(self, content: str) -> str:
         """Parse IDCODE_REGISTER attribute as binary string."""
-        m = re.search(
-            r'attribute\s+IDCODE_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*"([^"]+)"',
-            content, re.IGNORECASE
+        idcode = self._extract_vhdl_string(
+            content,
+            r'attribute\s+IDCODE_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*'
         )
-        if not m:
-            return ""
-
-        # Remove & and whitespace
-        idcode = m.group(1).replace('&', '').replace(' ', '').replace('\n', '')
-        # Remove inline comments
-        idcode = re.sub(r'--[^"]*', '', idcode)
+        # Remove whitespace and newlines
+        idcode = idcode.replace(' ', '').replace('\n', '').replace('\r', '')
         return idcode.strip()
 
-    @staticmethod
-    def _parse_usercode_register(content: str) -> str:
+    def _parse_usercode_register(self, content: str) -> str:
         """Parse USERCODE_REGISTER attribute."""
-        m = re.search(
-            r'attribute\s+USERCODE_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*"([^"]+)"',
-            content, re.IGNORECASE
+        usercode = self._extract_vhdl_string(
+            content,
+            r'attribute\s+USERCODE_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*'
         )
-        return m.group(1).replace('&', '').replace(' ', '') if m else ""
+        return usercode.replace(' ', '').replace('\n', '')
 
     @staticmethod
     def _parse_boundary_length(content: str) -> int:
@@ -284,44 +327,42 @@ class BSDLParser:
         )
         return int(m.group(1)) if m else 0
 
-    @staticmethod
-    def _parse_boundary_register(content: str) -> list[BoundaryCell]:
+    def _parse_boundary_register(self, content: str) -> list[BoundaryCell]:
         """Parse BOUNDARY_REGISTER attribute.
 
-        Parses all boundary cell definitions.
+        Parses all boundary cell definitions from the (possibly multi-line)
+        BOUNDARY_REGISTER attribute value.
         """
         cells = []
 
-        m = re.search(
-            r'attribute\s+BOUNDARY_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*"([^"]+)"',
-            content, re.IGNORECASE | re.DOTALL
+        reg_str = self._extract_vhdl_string(
+            content,
+            r'attribute\s+BOUNDARY_REGISTER\s+of\s+\w+\s*:\s*entity\s+is\s*'
         )
-        if not m:
+        if not reg_str:
             return cells
 
-        reg_str = m.group(1)
-
-        # Remove & concatenation and clean up
-        reg_str = reg_str.replace('&', '').replace('\n', ' ').replace('\r', '')
+        # Clean up: remove & concatenation markers and normalize whitespace
+        reg_str = reg_str.replace('&', ' ').replace('\n', ' ').replace('\r', '')
 
         # Parse each cell definition
-        # Pattern: "NNN (CELL_TYPE, PORT, FUNCTION, SAFE[, CCELL, DISVAL, DISRSLT])"
+        # Pattern: NNN (CELL_TYPE, PORT, FUNCTION, SAFE[, CCELL, DISVAL, DISRSLT])
         cell_pattern = re.compile(
-            r'"?\s*(\d+)\s*'  # Cell index
-            r'\(\s*(\w+)\s*'  # Cell type (BC_1, BC_2, etc.)
-            r',\s*(\S+?)\s*'  # Port name or *
-            r',\s*(\w+)\s*'  # Function (input, output3, etc.)
-            r',\s*([01XZ])\s*'  # Safe value
+            r'(\d+)\s*'          # Cell index
+            r'\(\s*(\w+)\s*'     # Cell type (BC_1, BC_2, etc.)
+            r',\s*([^,]+?)\s*'   # Port name or *
+            r',\s*(\w+)\s*'      # Function (input, output3, etc.)
+            r',\s*([01XZ])\s*'   # Safe value
             r'(?:,\s*(\d+)\s*)?'  # Optional: control cell index
             r'(?:,\s*([01XZ])\s*)?'  # Optional: disable value
-            r'(?:,\s*(\w+)\s*)?'  # Optional: disable result (Z, X, etc.)
-            r'\)\s*"?'  # Close paren
+            r'(?:,\s*(\w+)\s*)?'  # Optional: disable result (Z, WEAK0, WEAK1, etc.)
+            r'\)'                 # Close paren
         )
 
         for cm in cell_pattern.finditer(reg_str):
             index = int(cm.group(1))
             cell_type = cm.group(2)
-            port_name = cm.group(3).strip().rstrip(',')
+            port_name = cm.group(3).strip()
             function = cm.group(4)
             safe_str = cm.group(5)
 
@@ -370,21 +411,19 @@ class BSDLParser:
         )
         return m.group(1) if m else ""
 
-    @staticmethod
-    def _parse_register_access(content: str) -> dict[str, str]:
+    def _parse_register_access(self, content: str) -> dict[str, str]:
         """Parse REGISTER_ACCESS attribute."""
         result = {}
 
-        m = re.search(
-            r'attribute\s+REGISTER_ACCESS\s+of\s+\w+\s*:\s*entity\s+is\s*"([^"]+)"',
-            content, re.IGNORECASE | re.DOTALL
+        access_str = self._extract_vhdl_string(
+            content,
+            r'attribute\s+REGISTER_ACCESS\s+of\s+\w+\s*:\s*entity\s+is\s*'
         )
-        if not m:
+        if not access_str:
             return result
 
-        access_str = m.group(1).replace('&', '').replace('\n', '')
-
-        # Parse entries like: "BOUNDARY (SAMPLE,PRELOAD,EXTEST)"
+        # Parse entries like: BOUNDARY (SAMPLE,PRELOAD,EXTEST)
+        # or: DATAREG[57] (XSC_DNA)
         entries = re.findall(r'(\w+)\s*\[?(\d*)\]?\s*\(([^)]+)\)', access_str)
         for reg_name, length, instructions in entries:
             result[reg_name] = instructions

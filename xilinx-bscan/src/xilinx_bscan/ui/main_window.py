@@ -761,7 +761,7 @@ class MainWindow(QMainWindow):
         """Load a BSDL file."""
         filepath, _ = QFileDialog.getOpenFileName(
             self, "Load BSDL File", "",
-            "BSDL Files (*.bsdl *.txt);;All Files (*)"
+            "BSDL Files (*.bsdl *.bsd *.txt);;All Files (*)"
         )
         if not filepath:
             return

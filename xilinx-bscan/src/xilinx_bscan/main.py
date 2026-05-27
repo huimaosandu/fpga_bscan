@@ -47,20 +47,40 @@ def main():
     window = MainWindow()
     window.show()
 
-    # Auto-load BSDL if available
+    # Auto-load BSDL if available (search both .bsdl and .bsd extensions)
     project_root = find_project_root()
-    bsdl_paths = [
-        project_root / "data" / "bsdl" / "xc7z020_clg400.bsdl",
-        Path(__file__).resolve().parent.parent.parent / "data" / "bsdl" / "xc7z020_clg400.bsdl",
+    bsdl_search_dirs = [
+        project_root,
+        project_root.parent,
+        Path(__file__).resolve().parent.parent.parent,
+    ]
+    bsdl_filenames = [
+        "xc7z020_clg400.bsdl",
+        "xc7z020_clg400.bsd",
+    ]
+    bsdl_subdirs = [
+        "data/bsdl",
+        "upload",
+        "",
     ]
 
-    for bsdl_path in bsdl_paths:
-        if bsdl_path.exists():
-            try:
-                window._load_bsdl_file(str(bsdl_path))
+    bsdl_loaded = False
+    for search_dir in bsdl_search_dirs:
+        if bsdl_loaded:
+            break
+        for subdir in bsdl_subdirs:
+            if bsdl_loaded:
                 break
-            except Exception as e:
-                logging.warning(f"Auto-load BSDL failed: {e}")
+            base = search_dir / subdir if subdir else search_dir
+            for filename in bsdl_filenames:
+                bsdl_path = base / filename
+                if bsdl_path.exists():
+                    try:
+                        window._load_bsdl_file(str(bsdl_path))
+                        bsdl_loaded = True
+                        break
+                    except Exception as e:
+                        logging.warning(f"Auto-load BSDL failed: {e}")
 
     sys.exit(app.exec())
 
