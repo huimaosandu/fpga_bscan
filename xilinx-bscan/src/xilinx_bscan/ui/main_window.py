@@ -381,24 +381,54 @@ class MainWindow(QMainWindow):
 
         extest_info = QLabel(
             "⚠️ EXTEST drives output pins! Use with caution.\n"
-            "In safe mode, all outputs are set to high-Z (no driving).\n"
-            "You can set individual pin values below."
+            "每个IO引脚包含3个cell: Control(输出使能) + Output3(输出值) + Input(输入捕获)\n"
+            "勾选'Enable'=使能输出(驱动引脚), 不勾选=High-Z(安全,不驱动)\n"
+            "勾选'Out Val'=输出高电平(1), 不勾选=输出低电平(0)"
         )
         extest_info.setStyleSheet("color: #d32f2f; padding: 8px; font-weight: bold;")
         extest_layout.addWidget(extest_info)
 
+        # Filter bar for EXTEST
+        extest_filter_bar = QHBoxLayout()
+        extest_filter_bar.addWidget(QLabel("Filter:"))
+        self._extest_filter_combo = QComboBox()
+        self._extest_filter_combo.addItems([
+            "All I/O Pins", "IO_ Only", "PS_MIO Only", "PS_DDR Only",
+            "Outputs Only", "Inputs Only",
+        ])
+        self._extest_filter_combo.currentIndexChanged.connect(self._on_extest_filter_changed)
+        extest_filter_bar.addWidget(self._extest_filter_combo)
+
+        self._extest_search = QComboBox()
+        self._extest_search.setEditable(True)
+        self._extest_search.setPlaceholderText("Search pin name...")
+        extest_filter_bar.addWidget(self._extest_search, 1)
+
+        extest_filter_bar.addStretch()
+        extest_layout.addLayout(extest_filter_bar)
+
         self._extest_pin_table = QTableWidget()
-        self._extest_pin_table.setColumnCount(6)
+        self._extest_pin_table.setColumnCount(8)
         self._extest_pin_table.setHorizontalHeaderLabels([
-            "Port", "Pin", "Function", "Output Value", "Enable Output", "Captured Input"
+            "Port", "Pin", "Cells", "Enable\nOutput", "Output\nValue",
+            "Ctrl\nCell", "Captured\nInput", "Pin State"
         ])
         self._extest_pin_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._extest_pin_table.setAlternatingRowColors(True)
         extest_layout.addWidget(self._extest_pin_table)
 
         extest_btn_bar = QHBoxLayout()
         self._extest_set_all_highz_btn = QPushButton("Set All High-Z")
         self._extest_set_all_highz_btn.clicked.connect(self._on_extest_set_all_highz)
         extest_btn_bar.addWidget(self._extest_set_all_highz_btn)
+
+        self._extest_set_all_drive_low_btn = QPushButton("Set All Drive Low")
+        self._extest_set_all_drive_low_btn.clicked.connect(self._on_extest_set_all_drive_low)
+        extest_btn_bar.addWidget(self._extest_set_all_drive_low_btn)
+
+        self._extest_set_all_drive_high_btn = QPushButton("Set All Drive High")
+        self._extest_set_all_drive_high_btn.clicked.connect(self._on_extest_set_all_drive_high)
+        extest_btn_bar.addWidget(self._extest_set_all_drive_high_btn)
 
         self._extest_execute_custom_btn = QPushButton("⚡ Execute EXTEST")
         self._extest_execute_custom_btn.setEnabled(False)
@@ -411,7 +441,7 @@ class MainWindow(QMainWindow):
 
         self._extest_result_text = QTextEdit()
         self._extest_result_text.setReadOnly(True)
-        self._extest_result_text.setMaximumHeight(150)
+        self._extest_result_text.setMaximumHeight(120)
         self._extest_result_text.setFont(QFont("Consolas", 9))
         extest_layout.addWidget(self._extest_result_text)
 
@@ -895,8 +925,10 @@ class MainWindow(QMainWindow):
             return
         if self._current_bsdl is None:
             return
+        if not hasattr(self, '_extest_pin_groups') or not self._extest_pin_groups:
+            return
 
-        # Build BSR data from EXTEST pin table
+        # Build BSR data from EXTEST pin table (using pin groups)
         bsdl = self._current_bsdl
         bsr_data = JTAGEngine._build_safe_bsr(bsdl)
 
@@ -906,30 +938,36 @@ class MainWindow(QMainWindow):
                 continue
             port_name = port_item.text()
 
-            # Get output value checkbox
-            val_widget = self._extest_pin_table.cellWidget(row, 3)
-            enable_widget = self._extest_pin_table.cellWidget(row, 4)
+            # Look up pin group
+            cells = self._extest_pin_groups.get(port_name)
+            if cells is None:
+                continue
 
-            if val_widget and enable_widget:
-                output_val = 1 if val_widget.isChecked() else 0
-                enable = enable_widget.isChecked()
+            ctrl_cell = cells["control"]
+            out_cell = cells["output"]
 
-                # Find matching cells in BSDL
-                for cell in bsdl.boundary_cells:
-                    if cell.port_name == port_name:
-                        if cell.function in ("output2", "output3"):
-                            bsr_data[cell.index] = output_val
-                            if cell.control_cell is not None:
-                                ctrl_cell = bsdl.boundary_cells[cell.control_cell]
-                                if enable:
-                                    bsr_data[cell.control_cell] = 1 - (ctrl_cell.disable_value or 1)
-                                else:
-                                    bsr_data[cell.control_cell] = ctrl_cell.disable_value or 1
-                        elif cell.function in ("control", "controlr"):
-                            if enable:
-                                bsr_data[cell.index] = 1 - (cell.disable_value or 1)
-                            else:
-                                bsr_data[cell.index] = cell.disable_value or 1
+            # Get widget values
+            enable_widget = self._extest_pin_table.cellWidget(row, 3)
+            val_widget = self._extest_pin_table.cellWidget(row, 4)
+
+            if ctrl_cell and out_cell:
+                enable = False
+                output_val = 0
+                if enable_widget and isinstance(enable_widget, QCheckBox):
+                    enable = enable_widget.isChecked()
+                if val_widget and isinstance(val_widget, QCheckBox):
+                    output_val = 1 if val_widget.isChecked() else 0
+
+                # Set output value
+                bsr_data[out_cell.index] = output_val
+
+                # Set control cell
+                if enable:
+                    # Enable output: control cell = NOT disable_value
+                    bsr_data[ctrl_cell.index] = 1 - (ctrl_cell.safe_value if ctrl_cell.safe_value is not None else 1)
+                else:
+                    # Disable output (High-Z): control cell = disable_value (safe_value)
+                    bsr_data[ctrl_cell.index] = ctrl_cell.safe_value if ctrl_cell.safe_value is not None else 1
 
         self._do_extest(bsr_data)
 
@@ -969,9 +1007,29 @@ class MainWindow(QMainWindow):
     def _on_extest_set_all_highz(self):
         """Set all output enables to unchecked in EXTEST table."""
         for row in range(self._extest_pin_table.rowCount()):
-            enable_widget = self._extest_pin_table.cellWidget(row, 4)
-            if enable_widget:
+            enable_widget = self._extest_pin_table.cellWidget(row, 3)
+            if enable_widget and isinstance(enable_widget, QCheckBox):
                 enable_widget.setChecked(False)
+
+    def _on_extest_set_all_drive_low(self):
+        """Set all outputs to drive low (enable=checked, value=unchecked)."""
+        for row in range(self._extest_pin_table.rowCount()):
+            enable_widget = self._extest_pin_table.cellWidget(row, 3)
+            val_widget = self._extest_pin_table.cellWidget(row, 4)
+            if enable_widget and isinstance(enable_widget, QCheckBox):
+                enable_widget.setChecked(True)
+            if val_widget and isinstance(val_widget, QCheckBox):
+                val_widget.setChecked(False)
+
+    def _on_extest_set_all_drive_high(self):
+        """Set all outputs to drive high (enable=checked, value=checked)."""
+        for row in range(self._extest_pin_table.rowCount()):
+            enable_widget = self._extest_pin_table.cellWidget(row, 3)
+            val_widget = self._extest_pin_table.cellWidget(row, 4)
+            if enable_widget and isinstance(enable_widget, QCheckBox):
+                enable_widget.setChecked(True)
+            if val_widget and isinstance(val_widget, QCheckBox):
+                val_widget.setChecked(True)
 
     def _on_export(self):
         """Export results to file."""
@@ -1075,25 +1133,63 @@ class MainWindow(QMainWindow):
         self._update_pin_table(result.pin_states)
         self._update_bsr_display(result.bsr_bits_out)
 
-        # Update captured input values in EXTEST table
-        for row in range(self._extest_pin_table.rowCount()):
-            port_item = self._extest_pin_table.item(row, 0)
-            if port_item is None:
-                continue
-            port_name = port_item.text()
+        # Update captured input values and pin state in EXTEST table
+        if hasattr(self, '_extest_pin_groups') and self._extest_pin_groups:
+            bsdl = self._extest_current_bsdl
+            for row in range(self._extest_pin_table.rowCount()):
+                port_item = self._extest_pin_table.item(row, 0)
+                if port_item is None:
+                    continue
+                port_name = port_item.text()
+                cells = self._extest_pin_groups.get(port_name)
+                if cells is None:
+                    continue
 
-            for ps in result.pin_states:
-                if ps["port_name"] == port_name and ps["function"] == "input":
-                    captured_item = QTableWidgetItem(str(ps.get("bit_value", "?")))
-                    self._extest_pin_table.setItem(row, 5, captured_item)
+                ctrl_cell = cells["control"]
+                out_cell = cells["output"]
+                in_cell = cells["input"]
+
+                # Get captured input value
+                if in_cell and in_cell.index < len(result.bsr_bits_out):
+                    input_val = result.bsr_bits_out[in_cell.index]
+                    self._extest_pin_table.setItem(row, 6, QTableWidgetItem(str(input_val)))
+
+                # Determine and display pin state
+                if ctrl_cell and out_cell:
+                    ctrl_val = bsr_data_val = 0
+                    if ctrl_cell.index < len(result.bsr_bits_out):
+                        ctrl_val = result.bsr_bits_out[ctrl_cell.index]
+                    out_val = 0
+                    if out_cell.index < len(result.bsr_bits_out):
+                        out_val = result.bsr_bits_out[out_cell.index]
+
+                    # Determine state
+                    is_enabled = (ctrl_val != ctrl_cell.safe_value) if ctrl_cell.safe_value is not None else (ctrl_val == 0)
+                    if is_enabled:
+                        state_str = f"DRIVE {'HIGH' if out_val else 'LOW'}"
+                        state_item = QTableWidgetItem(state_str)
+                        state_item.setForeground(QColor(0, 128, 0) if out_val else QColor(0, 0, 200))
+                    else:
+                        state_str = "High-Z"
+                        state_item = QTableWidgetItem(state_str)
+                        state_item.setForeground(QColor(128, 128, 128))
+                    self._extest_pin_table.setItem(row, 7, state_item)
+                elif in_cell and not out_cell:
+                    # Input-only pin
+                    if in_cell.index < len(result.bsr_bits_out):
+                        val = result.bsr_bits_out[in_cell.index]
+                        state_str = f"IN={'HIGH' if val else 'LOW'}"
+                        state_item = QTableWidgetItem(state_str)
+                        state_item.setForeground(QColor(0, 128, 0) if val else QColor(0, 0, 200))
+                        self._extest_pin_table.setItem(row, 7, state_item)
 
         self._extest_result_text.setText(result.summary())
 
         self._status_label.setText(f"EXTEST complete: {len(result.pin_states)} pins")
         self._log(f"EXTEST complete: {len(result.pin_states)} pin states")
 
-        # Switch to Pin States tab
-        self._tabs.setCurrentIndex(1)
+        # Switch to EXTEST Control tab
+        self._tabs.setCurrentIndex(3)
 
     def _on_operation_error(self, error_msg: str):
         """Handle operation error."""
@@ -1208,35 +1304,157 @@ class MainWindow(QMainWindow):
         return "\n".join(lines)
 
     def _update_extest_pin_table(self, bsdl: BSDLModel):
-        """Update EXTEST control table with BSDL pin info."""
-        io_cells = [c for c in bsdl.boundary_cells if c.port_name != "*"
-                    and c.function in ("input", "output2", "output3", "control", "controlr")]
+        """Update EXTEST control table with BSDL pin info.
 
-        self._extest_pin_table.setRowCount(len(io_cells))
+        Groups boundary cells by port name so each I/O pin is one row:
+        - For inout pins: Control cell (via output3.control_cell) + Output3 cell + Input cell → one row
+        - For input-only pins: Input cell → one row (no control)
+        - Control cells have port_name='*', so we find them via output3.control_cell reference
+        - Internal cells (*) are skipped
+        """
+        # Build index for quick lookup
+        cell_by_index = {c.index: c for c in bsdl.boundary_cells}
 
-        for i, cell in enumerate(io_cells):
-            pin = bsdl.get_pin_for_cell(cell.index) or cell.port_name
-
-            self._extest_pin_table.setItem(i, 0, QTableWidgetItem(cell.port_name))
-            self._extest_pin_table.setItem(i, 1, QTableWidgetItem(pin))
-            self._extest_pin_table.setItem(i, 2, QTableWidgetItem(cell.function))
-
+        # Build pin groups: port_name -> {control, output, input}
+        # Step 1: Group output and input cells by port_name
+        pin_groups: dict[str, dict] = {}
+        for cell in bsdl.boundary_cells:
+            if cell.port_name == "*":
+                continue
+            if cell.port_name not in pin_groups:
+                pin_groups[cell.port_name] = {
+                    "control": None,
+                    "output": None,
+                    "input": None,
+                }
             if cell.function in ("output2", "output3"):
-                # Output value checkbox
+                pin_groups[cell.port_name]["output"] = cell
+                # Find the control cell that controls this output
+                if cell.control_cell is not None and cell.control_cell in cell_by_index:
+                    pin_groups[cell.port_name]["control"] = cell_by_index[cell.control_cell]
+            elif cell.function == "input":
+                pin_groups[cell.port_name]["input"] = cell
+
+        # Store for filter/search and BSR building
+        self._extest_pin_groups = pin_groups
+        self._extest_current_bsdl = bsdl
+
+        # Display all by default
+        self._apply_extest_filter()
+
+    def _apply_extest_filter(self):
+        """Apply filter and search to EXTEST pin table."""
+        if not hasattr(self, '_extest_pin_groups') or not self._extest_pin_groups:
+            return
+
+        bsdl = self._extest_current_bsdl
+        pin_groups = self._extest_pin_groups
+
+        filter_mode = self._extest_filter_combo.currentIndex()
+        search_text = self._extest_search.currentText().strip().lower()
+
+        # Build display list
+        display_items = []
+        for port_name, cells in pin_groups.items():
+            # Filter by type
+            has_output = cells["output"] is not None
+            has_input = cells["input"] is not None
+
+            if filter_mode == 1:  # IO_ Only
+                if not port_name.startswith("IO_"):
+                    continue
+            elif filter_mode == 2:  # PS_MIO Only
+                if not port_name.startswith("PS_MIO"):
+                    continue
+            elif filter_mode == 3:  # PS_DDR Only
+                if not port_name.startswith("PS_DDR"):
+                    continue
+            elif filter_mode == 4:  # Outputs Only
+                if not has_output:
+                    continue
+            elif filter_mode == 5:  # Inputs Only
+                if not has_input:
+                    continue
+
+            # Search filter
+            if search_text:
+                pin = bsdl.get_pin_for_cell(
+                    (cells["output"] or cells["input"]).index
+                ) or ""
+                if search_text not in port_name.lower() and search_text not in pin.lower():
+                    continue
+
+            display_items.append((port_name, cells))
+
+        self._extest_pin_table.setRowCount(len(display_items))
+
+        for i, (port_name, cells) in enumerate(display_items):
+            ctrl_cell = cells["control"]
+            out_cell = cells["output"]
+            in_cell = cells["input"]
+
+            # Determine representative cell for pin lookup
+            rep_cell = out_cell or in_cell
+            pin = bsdl.get_pin_for_cell(rep_cell.index) or port_name
+
+            # Column 0: Port name
+            self._extest_pin_table.setItem(i, 0, QTableWidgetItem(port_name))
+
+            # Column 1: Physical pin
+            self._extest_pin_table.setItem(i, 1, QTableWidgetItem(pin))
+
+            # Column 2: Cell indices
+            cell_strs = []
+            if ctrl_cell:
+                cell_strs.append(f"C{ctrl_cell.index}")
+            if out_cell:
+                cell_strs.append(f"O{out_cell.index}")
+            if in_cell:
+                cell_strs.append(f"I{in_cell.index}")
+            self._extest_pin_table.setItem(i, 2, QTableWidgetItem("/".join(cell_strs)))
+
+            # Column 3: Enable Output checkbox (only for pins with control+output)
+            if ctrl_cell and out_cell:
+                enable_cb = QCheckBox()
+                enable_cb.setChecked(False)  # Default: High-Z (safe)
+                enable_cb.setToolTip(
+                    f"Control cell {ctrl_cell.index}: 勾选=使能输出, 不勾选=High-Z\n"
+                    f"(disable_value={ctrl_cell.safe_value}, 设为此值时输出禁用)"
+                )
+                self._extest_pin_table.setCellWidget(i, 3, enable_cb)
+            elif in_cell and not out_cell:
+                # Input-only pin, no output control
+                self._extest_pin_table.setItem(i, 3, QTableWidgetItem("N/A (input)"))
+
+            # Column 4: Output Value checkbox
+            if out_cell:
                 val_cb = QCheckBox()
-                val_cb.setChecked(False)
-                self._extest_pin_table.setCellWidget(i, 3, val_cb)
+                val_cb.setChecked(False)  # Default: output 0
+                val_cb.setToolTip(f"Output cell {out_cell.index}: 勾选=输出1(高), 不勾选=输出0(低)")
+                self._extest_pin_table.setCellWidget(i, 4, val_cb)
+            else:
+                self._extest_pin_table.setItem(i, 4, QTableWidgetItem("N/A (input)"))
 
-                # Enable output checkbox
-                enable_cb = QCheckBox()
-                enable_cb.setChecked(False)  # Default: high-Z (safe)
-                self._extest_pin_table.setCellWidget(i, 4, enable_cb)
-            elif cell.function in ("control", "controlr"):
-                enable_cb = QCheckBox()
-                enable_cb.setChecked(False)
-                self._extest_pin_table.setCellWidget(i, 4, enable_cb)
+            # Column 5: Control cell info
+            if ctrl_cell:
+                self._extest_pin_table.setItem(i, 5, QTableWidgetItem(
+                    f"{ctrl_cell.index} (dis={ctrl_cell.safe_value})"
+                ))
+            else:
+                self._extest_pin_table.setItem(i, 5, QTableWidgetItem("-"))
 
-            self._extest_pin_table.setItem(i, 5, QTableWidgetItem("-"))
+            # Column 6: Captured Input (will be filled after EXTEST)
+            self._extest_pin_table.setItem(i, 6, QTableWidgetItem("-"))
+
+            # Column 7: Pin State (will be filled after EXTEST)
+            state_item = QTableWidgetItem("High-Z")
+            state_item.setForeground(QColor(128, 128, 128))
+            self._extest_pin_table.setItem(i, 7, state_item)
+
+    def _on_extest_filter_changed(self, index: int):
+        """Handle EXTEST filter change."""
+        if hasattr(self, '_extest_pin_groups') and self._extest_pin_groups:
+            self._apply_extest_filter()
 
     def _log(self, message: str):
         """Append a message to the log."""
