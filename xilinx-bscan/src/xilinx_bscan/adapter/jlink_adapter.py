@@ -248,19 +248,24 @@ class JLinkAdapter(JTAGAdapter):
                     "or set the JLINK_PATH environment variable."
                 )
 
-            # Add DLL directory to PATH so ctypes can find it
             dll_dir = str(Path(dll_abs).parent)
+
+            # Set JLINK_HOME so pylink-square can find the DLL
+            os.environ["JLINK_HOME"] = dll_dir
+            logger.info(f"Set JLINK_HOME={dll_dir}")
+
+            # Add DLL directory to PATH so ctypes can find it
             if dll_dir not in os.environ.get("PATH", ""):
                 os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
                 logger.info(f"Added DLL dir to PATH: {dll_dir}")
 
-            # Try to preload the DLL
+            # Windows: add DLL directory for safe DLL search
             try:
                 os.add_dll_directory(dll_dir)
             except (OSError, AttributeError):
-                pass  # os.add_dll_directory not available on older Python
+                pass
 
-            # Try to preload DLL with ctypes to catch errors early
+            # Preload DLL with ctypes to verify it loads correctly
             try:
                 ctypes.CDLL(dll_abs)
                 logger.info(f"DLL preloaded successfully: {dll_abs}")
@@ -279,12 +284,10 @@ class JLinkAdapter(JTAGAdapter):
                 f"Project root: {_get_project_root()}"
             )
 
-        # Create JLink instance with explicit DLL path
-        try:
-            self._jlink = pylink.JLink(lib=str(Path(self._dll_path).resolve()))
-        except TypeError:
-            # Older pylink-square versions don't support lib parameter
-            self._jlink = pylink.JLink()
+        # Create JLink instance - do NOT pass lib= with a string path!
+        # pylink-square's JLink(lib=...) expects a JLinkDll object, not a path string.
+        # Instead, we set JLINK_HOME and PATH above so pylink finds the DLL.
+        self._jlink = pylink.JLink()
 
         # Open connection
         try:
