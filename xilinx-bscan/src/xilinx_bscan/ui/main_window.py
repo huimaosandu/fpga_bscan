@@ -510,6 +510,12 @@ class MainWindow(QMainWindow):
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
         logging.getLogger("xilinx_bscan").addHandler(handler)
 
+        # Flush any pending log messages that were queued before widget existed
+        if hasattr(self, '_pending_logs'):
+            for msg in self._pending_logs:
+                self._log_text.append(msg)
+            self._pending_logs.clear()
+
     def _apply_style(self):
         """Apply application stylesheet."""
         self.setStyleSheet("""
@@ -1234,10 +1240,16 @@ class MainWindow(QMainWindow):
 
     def _log(self, message: str):
         """Append a message to the log."""
-        self._log_text.append(message)
-        self._log_text.verticalScrollBar().setValue(
-            self._log_text.verticalScrollBar().maximum()
-        )
+        if hasattr(self, '_log_text') and self._log_text is not None:
+            self._log_text.append(message)
+            self._log_text.verticalScrollBar().setValue(
+                self._log_text.verticalScrollBar().maximum()
+            )
+        else:
+            # Queue messages for before the log widget is created
+            if not hasattr(self, '_pending_logs'):
+                self._pending_logs = []
+            self._pending_logs.append(message)
 
     def closeEvent(self, event):
         """Handle window close."""

@@ -57,48 +57,51 @@ def find_jlink_dll() -> Optional[str]:
 
     logger.info(f"Project root detected: {project_root}")
 
-    # 1. upload/ directory in project root (PRIMARY location for user DLLs)
-    upload_dir = project_root / "upload"
-    if upload_dir.exists():
-        dll_in_upload = upload_dir / dll_name
-        if dll_in_upload.exists():
-            logger.info(f"Found JLink DLL in upload/: {dll_in_upload}")
-            return str(dll_in_upload)
-        # Also check subdirectories
-        for f in upload_dir.rglob(dll_name):
-            if f.is_file():
-                logger.info(f"Found JLink DLL in upload/ subdirectory: {f}")
-                return str(f)
+    # Collect all directories to search (in priority order)
+    search_dirs = []
 
-    # 2. dll/ directory in project root
-    dll_dir = project_root / "dll"
-    if dll_dir.exists():
-        dll_in_dll_dir = dll_dir / dll_name
-        if dll_in_dll_dir.exists():
-            logger.info(f"Found JLink DLL in dll/: {dll_in_dll_dir}")
-            return str(dll_in_dll_dir)
+    # 1. upload/ in project root (PRIMARY - user DLLs)
+    search_dirs.append(("project upload/", project_root / "upload"))
 
-    # 3. Project root directory
-    dll_in_root = project_root / dll_name
-    if dll_in_root.exists():
-        logger.info(f"Found JLink DLL in project root: {dll_in_root}")
-        return str(dll_in_root)
+    # 2. Parent directory upload/ (common when project is a subfolder)
+    #    e.g. "Xilinx FPGA Boundary Scan Tool/upload/" when project is
+    #    "Xilinx FPGA Boundary Scan Tool/xilinx-bscan/"
+    parent_dir = project_root.parent
+    search_dirs.append(("parent upload/", parent_dir / "upload"))
 
-    # 4. Current working directory
+    # 3. dll/ in project root
+    search_dirs.append(("project dll/", project_root / "dll"))
+
+    # 4. Project root directory
+    search_dirs.append(("project root", project_root))
+
+    # 5. Parent directory (DLL might be alongside the project)
+    search_dirs.append(("parent dir", parent_dir))
+
+    # Search all directories
+    for label, search_dir in search_dirs:
+        if search_dir.exists() and search_dir.is_dir():
+            # Direct match
+            dll_path = search_dir / dll_name
+            if dll_path.exists():
+                logger.info(f"Found JLink DLL in {label}: {dll_path}")
+                return str(dll_path)
+            # Also check subdirectories (one level)
+            for f in search_dir.rglob(dll_name):
+                if f.is_file():
+                    logger.info(f"Found JLink DLL in {label} subdirectory: {f}")
+                    return str(f)
+            logger.debug(f"{label} exists but {dll_name} not found there")
+        else:
+            logger.debug(f"{label} does not exist: {search_dir}")
+
+    # Current working directory
     cwd_path = Path.cwd() / dll_name
     if cwd_path.exists():
         logger.info(f"Found JLink DLL in CWD: {cwd_path}")
         return str(cwd_path)
 
-    # Also check upload/ relative to CWD
-    cwd_upload = Path.cwd() / "upload"
-    if cwd_upload.exists():
-        dll_in_cwd_upload = cwd_upload / dll_name
-        if dll_in_cwd_upload.exists():
-            logger.info(f"Found JLink DLL in CWD upload/: {dll_in_cwd_upload}")
-            return str(dll_in_cwd_upload)
-
-    # 5. JLINK_PATH environment variable
+    # JLINK_PATH environment variable
     jlink_path = os.environ.get("JLINK_PATH", "")
     if jlink_path:
         jlink_dir = Path(jlink_path)
@@ -112,7 +115,7 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in JLINK_PATH dir: {dll_in_dir}")
                 return str(dll_in_dir)
 
-    # 6. Segger installation directories (Windows)
+    # Segger installation directories (Windows)
     if sys.platform == "win32":
         segger_dirs = [
             Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "SEGGER" / "JLink",
@@ -138,7 +141,7 @@ def find_jlink_dll() -> Optional[str]:
                     logger.info(f"Found JLink DLL in Segger dir: {dll_path}")
                     return str(dll_path)
 
-    # 7. System PATH directories
+    # System PATH directories
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
     for path_dir in path_dirs:
         if path_dir:
@@ -147,7 +150,7 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in PATH: {dll_path}")
                 return str(dll_path)
 
-    # 8. Next to the Python executable (for embedded Python)
+    # Next to the Python executable (for embedded Python)
     python_dir = Path(sys.executable).parent
     dll_in_python_dir = python_dir / dll_name
     if dll_in_python_dir.exists():
@@ -155,7 +158,17 @@ def find_jlink_dll() -> Optional[str]:
         return str(dll_in_python_dir)
 
     logger.warning(f"JLink DLL ({dll_name}) not found!")
-    logger.warning(f"Searched: upload/={upload_dir.exists()}, project_root={project_root}")
+    logger.warning(f"Project root: {project_root}")
+    logger.warning(f"Parent dir: {parent_dir}")
+    logger.warning(f"CWD: {Path.cwd()}")
+    logger.warning(
+        "Please do one of:\n"
+        "  1. Copy JLink_x64.dll to the 'upload/' folder in the project directory\n"
+        "  2. Copy JLink_x64.dll to the 'upload/' folder next to the project directory\n"
+        "  3. Set DLL path in the UI adapter bar\n"
+        "  4. Set JLINK_PATH environment variable\n"
+        "  5. Install Segger J-Link software"
+    )
     return None
 
 
