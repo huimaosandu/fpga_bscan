@@ -1,18 +1,13 @@
 ---
 Task ID: 1
 Agent: Main Agent
-Task: Xilinx FPGA Boundary Scan Python工程开发
+Task: Xilinx FPGA Boundary Scan Python project development
 
 Work Log:
-- 分析了用户上传的BSDL文件(xc7z020_clg400)、ftd2xx.dll导出函数报告、JLink_x64.dll导出函数报告
-- 分析了TopJTAG UI截图参考
-- 设计了分层架构：UI → Operation → Engine → Adapter
-- 创建了uv项目结构(pyproject.toml)
-- 实现了JTAG核心引擎、BSDL解析器、三种适配器、IDCODE/SAMPLE/EXTEST操作
-- 实现了PyQt6 UI界面(仿TopJTAG风格)
+- Created full project structure with JTAG engine, BSDL parser, adapters, operations, PyQt6 UI
 
 Stage Summary:
-- 完整Python工程位于 /home/z/my-project/xilinx-bscan/
+- Project at /home/z/my-project/xilinx-bscan/
 
 ---
 Task ID: 2
@@ -20,24 +15,33 @@ Agent: Main Agent
 Task: Redesign UI to match TopJTag Probe interface, remove dual-TAP button
 
 Work Log:
-- Read CSDN blog article about TopJTag Probe usage
-- Analyzed TopJTag key UI features: left pin list tree, toolbar with Instruction dropdown, waveform view for pin control
-- Completely rewrote main_window.py to match TopJTag Probe interface
-- Removed separate "Dual-TAP IDCODE" button (functionality merged into "Detect Chain")
-- Added Instruction dropdown (SAMPLE/EXTEST/INTEST/BYPASS) in both adapter bar and toolbar
-- Added Run button to execute selected instruction
-- Replaced tab-based center panel with TopJTag-style waveform view
-- Created PinWaveRow widget for each I/O pin with drive controls (Set 0/1/Toggle/High-Z)
-- Added Pin Definitions tree in left panel with right-click Add to Waveform
-- Auto-detect chain now also tries dual-TAP read for Zynq devices
-- Added batch controls: All High-Z, All Low, All High
-- EXTEST auto-runs when pin drive state changes (TopJTag behavior)
-- Added waveform filter and search
-- BSR Register display moved to collapsible group at bottom of right panel
-- Simplified adapter connection bar
+- Rewrote main_window.py to TopJTag style with Instruction dropdown, Run button, waveform pin view
+- Removed Dual-TAP button (merged into Detect Chain auto-detection)
 
 Stage Summary:
-- main_window.py completely rewritten to TopJTag style
-- Dual-TAP IDCODE button removed, functionality merged into Detect Chain
-- New features: Instruction dropdown, Run button, Waveform pin view with per-pin drive controls
-- Python syntax validated successfully
+- TopJTag-style UI with waveform pin rows, right-click context menus
+
+---
+Task ID: 3
+Agent: Main Agent
+Task: Add Hz-level frequencies, real-time waveform display with QPainter, auto-sampling
+
+Work Log:
+- Added frequency options: 1, 50, 100, 500 Hz, 1k, 5k, 10k, 100k, 500k, 1M, 5M, 10M, 15M Hz
+- Completely replaced PinWaveRow list with WaveformRenderer (QPainter-based logic analyzer display)
+- Created SignalData model for storing waveform transitions (only stores transitions to save memory)
+- WaveformRenderer draws colored square waves on dark background with signal names and value badges
+- Added right-click context menu on Pin Definitions: Add to Waveform, Remove, Set to 0, Set to 1, Set High-Z
+- Added auto-sampling mode: Start/Stop button with configurable interval (50ms-2000ms)
+- Auto-sampling uses QTimer to repeatedly run SAMPLE or EXTEST operations
+- Each sample updates waveform data in real-time, auto-scrolls to latest
+- Added zoom in/out for waveform, clear waveform button
+- Sample counter display
+- EXTEST mode: drive state changes recorded as waveform events (High-Z shown as mid-level)
+- Batch controls: All High-Z, All Low, All High
+
+Stage Summary:
+- Real-time logic-analyzer style waveform display with QPainter
+- Auto-sampling with configurable interval
+- Right-click pin tree for Add/Remove/Set0/Set1/SetHighZ
+- Frequency range: 1Hz to 15MHz
