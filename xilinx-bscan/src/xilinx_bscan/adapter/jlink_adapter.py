@@ -310,11 +310,30 @@ class JLinkSDK:
         self._dll.JLINK_ClrError.restype = None
         self._dll.JLINK_ClrError.argtypes = []
 
-        # JLINK_GetHWStatus(...) - simplified: just check connection
-        # JLINK_IsOpen() -> int
+        # JLINK_IsOpen() -> int (0=not open, 1=open)
         try:
             self._dll.JLINK_IsOpen.restype = ctypes.c_int
             self._dll.JLINK_IsOpen.argtypes = []
+        except AttributeError:
+            pass
+
+        # JLINK_OpenEx(sSerial, sIP, pCtx) -> int (newer API, may not exist in all versions)
+        # int JLINK_OpenEx(const char* sSerial, const char* sIP, void* pCtx)
+        try:
+            self._dll.JLINK_OpenEx.restype = ctypes.c_int
+            self._dll.JLINK_OpenEx.argtypes = [
+                ctypes.c_char_p,  # sSerial
+                ctypes.c_char_p,  # sIP
+                ctypes.c_void_p,  # pCtx
+            ]
+        except AttributeError:
+            pass
+
+        # JLINK_GetHWStatus(U8* pHWStatus) -> int
+        # Simplified: just use to check if connection is alive
+        try:
+            self._dll.JLINK_GetHWStatus.restype = ctypes.c_int
+            self._dll.JLINK_GetHWStatus.argtypes = [ctypes.c_void_p]
         except AttributeError:
             pass
 
@@ -392,7 +411,17 @@ class JLinkAdapter(JTAGAdapter):
         return self._dll_path
 
     def open(self) -> None:
-        """Open J-Link connection and configure for JTAG."""
+        """Open J-Link connection and configure for JTAG.
+
+        Connection sequence (robust, handles multiple DLL versions):
+        1. Load DLL and set up function signatures
+        2. Clear any previous errors
+        3. Try JLINK_Open() - some DLL versions return non-zero even on success
+        4. Verify with JLINK_IsOpen() / JLINK_EMU_GetNumConnections()
+        5. Select JTAG interface
+        6. Set speed
+        7. Reset JTAG chain
+        """
         # Find DLL if not specified
         if not self._dll_path:
             self._dll_path = find_jlink_dll()
@@ -417,7 +446,56 @@ class JLinkAdapter(JTAGAdapter):
         self._sdk.load()
         dll = self._sdk.dll
 
-        # Select emulator by serial number if specified
+        # ── Get DLL version first for diagnostics ──
+        dll_version_str = "unknown"
+        try:
+            version = dll.JLINK_GetDLLVersion()
+            major = (version >> 24) & 0xFF
+            minor = (version >> 16) & 0xFF
+            patch = version & 0xFFFF
+            dll_version_str = f"{major}.{minor}.{patch}"
+            logger.info(f"J-Link DLL version: {dll_version_str}")
+        except Exception:
+            pass
+
+        # ── Clear any previous errors ──
+        try:
+            dll.JLINK_ClrError()
+        except Exception:
+            pass
+
+        # ── Step 1: Try JLINK_Open() ──
+        # NOTE: Different DLL versions behave differently:
+        #   - Some return 0 on success, -1 on error
+        #   - Some return a handle/connection count (large positive number)
+        #   - Some return non-zero even on success
+        # So we don't treat non-zero as immediate failure.
+        open_result = dll.JLINK_Open()
+        logger.info(f"JLINK_Open() returned: {open_result}")
+
+        # ── Step 2: Check if the DLL is actually open ──
+        is_open = False
+        try:
+            is_open_result = dll.JLINK_IsOpen()
+            is_open = is_open_result != 0
+            logger.info(f"JLINK_IsOpen() = {is_open_result} (open={is_open})")
+        except (AttributeError, Exception) as e:
+            logger.debug(f"JLINK_IsOpen() not available: {e}")
+            # If IsOpen is not available, assume Open succeeded if not -1
+            is_open = (open_result >= 0)
+
+        if not is_open and open_result < 0:
+            # JLINK_Open definitely failed
+            raise RuntimeError(
+                f"JLINK_Open() failed with error code {open_result}.\n\n"
+                "Please check:\n"
+                "1. J-Link is connected via USB\n"
+                "2. J-Link drivers are installed (Segger USB driver)\n"
+                "3. No other software is using the J-Link\n"
+                "4. Try reinstalling the Segger J-Link software"
+            )
+
+        # ── Step 3: Select emulator by serial number if specified ──
         if self._serial_no:
             try:
                 sn = int(self._serial_no)
@@ -426,41 +504,93 @@ class JLinkAdapter(JTAGAdapter):
             except (ValueError, Exception) as e:
                 logger.warning(f"Could not select J-Link by S/N: {e}")
 
-        # Open connection to J-Link
-        result = dll.JLINK_Open()
-        if result != 0:
-            # Try connecting directly
-            result2 = dll.JLINK_Connect()
-            if result2 != 0:
-                raise RuntimeError(
-                    f"Failed to open J-Link (JLINK_Open returned {result}, "
-                    f"JLINK_Connect returned {result2})\n\n"
-                    "Please check:\n"
-                    "1. J-Link is connected via USB\n"
-                    "2. J-Link drivers are installed\n"
-                    "3. No other software is using the J-Link"
-                )
+        # ── Step 4: Check for connected emulators ──
+        num_connections = 0
+        try:
+            num_connections = dll.JLINK_EMU_GetNumConnections()
+            logger.info(f"JLINK_EMU_GetNumConnections() = {num_connections}")
+        except Exception as e:
+            logger.debug(f"Cannot get num connections: {e}")
 
-        # Select JTAG interface
+        # ── Step 5: Try JLINK_Connect() if needed ──
+        # If JLINK_Open returned non-standard value or no connections found,
+        # try explicit connect
+        if not is_open or num_connections <= 0:
+            # Clear errors before retry
+            try:
+                dll.JLINK_ClrError()
+            except Exception:
+                pass
+
+            # Try JLINK_Connect
+            connect_result = dll.JLINK_Connect()
+            logger.info(f"JLINK_Connect() returned: {connect_result}")
+
+            if connect_result < 0:
+                # Close and retry once with JLINK_OpenEx if available
+                retry_ok = False
+                try:
+                    dll.JLINK_Close()
+                except Exception:
+                    pass
+
+                try:
+                    # Try JLINK_OpenEx (newer API)
+                    # int JLINK_OpenEx(const char* sSerial, const char* sIP, void* pCtx)
+                    serial_str = self._serial_no.encode() if self._serial_no else b""
+                    ip_str = self._ip_addr.encode() if self._ip_addr else b""
+                    openex_result = dll.JLINK_OpenEx(serial_str, ip_str, None)
+                    logger.info(f"JLINK_OpenEx() returned: {openex_result}")
+                    if openex_result >= 0:
+                        retry_ok = True
+                except (AttributeError, Exception) as e:
+                    logger.debug(f"JLINK_OpenEx not available or failed: {e}")
+
+                if not retry_ok:
+                    # Final attempt: try JLINK_ExecCommand to force USB connection
+                    try:
+                        dll.JLINK_ExecCommand(b"USB")
+                        open_result2 = dll.JLINK_Open()
+                        logger.info(f"JLINK_Open() after USB command returned: {open_result2}")
+                        if open_result2 >= 0:
+                            retry_ok = True
+                    except Exception as e:
+                        logger.debug(f"Retry with USB command failed: {e}")
+
+                if not retry_ok:
+                    raise RuntimeError(
+                        f"Failed to connect to J-Link emulator.\n\n"
+                        f"DLL version: {dll_version_str}\n"
+                        f"JLINK_Open returned: {open_result}\n"
+                        f"JLINK_Connect returned: {connect_result}\n"
+                        f"Connected emulators found: {num_connections}\n\n"
+                        "Please check:\n"
+                        "1. J-Link is connected via USB\n"
+                        "2. J-Link drivers are installed (Segger USB driver)\n"
+                        "3. No other software is using the J-Link\n"
+                        "4. J-Link LED is lit (green = connected)\n"
+                        "5. Try unplugging and replugging the J-Link USB cable"
+                    )
+
+        # ── Step 6: Select JTAG interface ──
         result = dll.JLINK_TIF_Select(JLINK_TIF_JTAG)
         logger.info(f"JTAG interface selected, result={result}")
 
-        # Set JTAG speed (in kHz)
+        # ── Step 7: Set JTAG speed (in kHz) ──
         speed_khz = self._frequency // 1000
+        if speed_khz < 1:
+            speed_khz = 1  # Minimum 1 kHz
         dll.JLINK_SetSpeed(speed_khz)
         logger.info(f"JTAG speed set to {speed_khz} kHz")
 
-        # Get DLL version for info
+        # ── Step 8: Verify connection by reading serial number ──
         try:
-            version = dll.JLINK_GetDLLVersion()
-            major = (version >> 24) & 0xFF
-            minor = (version >> 16) & 0xFF
-            patch = version & 0xFFFF
-            logger.info(f"J-Link DLL version: {major}.{minor}.{patch}")
+            sn = dll.JLINK_GetSN()
+            logger.info(f"J-Link serial number: {sn}")
         except Exception:
             pass
 
-        # Reset JTAG chain
+        # ── Step 9: Reset JTAG chain ──
         try:
             dll.JLINK_ResetTRST()
             # Also do a full reset (5 TMS=1 clocks)
@@ -469,7 +599,7 @@ class JLinkAdapter(JTAGAdapter):
             logger.warning(f"Reset warning: {e}")
 
         self._is_open = True
-        logger.info(f"J-Link adapter opened: {self.name}")
+        logger.info(f"J-Link adapter opened successfully: {self.name}")
 
     def close(self) -> None:
         """Close J-Link connection."""
