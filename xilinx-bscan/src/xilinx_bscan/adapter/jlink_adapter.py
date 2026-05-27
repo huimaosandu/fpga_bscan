@@ -19,27 +19,86 @@ from .base import JTAGAdapter
 logger = logging.getLogger(__name__)
 
 
+def _get_project_root() -> Path:
+    """Get the project root directory.
+
+    Search upward from this file for pyproject.toml.
+    Also supports the case where the project is in a subdirectory.
+    """
+    # Start from this file's location
+    current = Path(__file__).resolve()
+
+    # Walk up looking for pyproject.toml
+    for parent in current.parents:
+        if (parent / "pyproject.toml").exists():
+            return parent
+
+    # Fallback: assume src/xilinx_bscan/adapter/ -> project root
+    return Path(__file__).resolve().parent.parent.parent.parent
+
+
 def find_jlink_dll() -> Optional[str]:
     """Auto-detect JLink_x64.dll location.
 
     Search order:
-    1. Current working directory
-    2. JLINK_PATH environment variable
-    3. Segger installation directories (Windows)
-    4. System PATH directories
+    1. upload/ directory in project root (user-placed DLLs)
+    2. dll/ directory in project root
+    3. Current working directory
+    4. JLINK_PATH environment variable
+    5. Segger installation directories (Windows)
+    6. System PATH directories
+    7. Next to the executable/script
 
     Returns:
         Full path to JLink_x64.dll or None if not found.
     """
     dll_name = "JLink_x64.dll"
+    project_root = _get_project_root()
 
-    # 1. Current working directory
+    logger.info(f"Project root detected: {project_root}")
+
+    # 1. upload/ directory in project root (PRIMARY location for user DLLs)
+    upload_dir = project_root / "upload"
+    if upload_dir.exists():
+        dll_in_upload = upload_dir / dll_name
+        if dll_in_upload.exists():
+            logger.info(f"Found JLink DLL in upload/: {dll_in_upload}")
+            return str(dll_in_upload)
+        # Also check subdirectories
+        for f in upload_dir.rglob(dll_name):
+            if f.is_file():
+                logger.info(f"Found JLink DLL in upload/ subdirectory: {f}")
+                return str(f)
+
+    # 2. dll/ directory in project root
+    dll_dir = project_root / "dll"
+    if dll_dir.exists():
+        dll_in_dll_dir = dll_dir / dll_name
+        if dll_in_dll_dir.exists():
+            logger.info(f"Found JLink DLL in dll/: {dll_in_dll_dir}")
+            return str(dll_in_dll_dir)
+
+    # 3. Project root directory
+    dll_in_root = project_root / dll_name
+    if dll_in_root.exists():
+        logger.info(f"Found JLink DLL in project root: {dll_in_root}")
+        return str(dll_in_root)
+
+    # 4. Current working directory
     cwd_path = Path.cwd() / dll_name
     if cwd_path.exists():
         logger.info(f"Found JLink DLL in CWD: {cwd_path}")
         return str(cwd_path)
 
-    # 2. JLINK_PATH environment variable
+    # Also check upload/ relative to CWD
+    cwd_upload = Path.cwd() / "upload"
+    if cwd_upload.exists():
+        dll_in_cwd_upload = cwd_upload / dll_name
+        if dll_in_cwd_upload.exists():
+            logger.info(f"Found JLink DLL in CWD upload/: {dll_in_cwd_upload}")
+            return str(dll_in_cwd_upload)
+
+    # 5. JLINK_PATH environment variable
     jlink_path = os.environ.get("JLINK_PATH", "")
     if jlink_path:
         jlink_dir = Path(jlink_path)
@@ -53,7 +112,7 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in JLINK_PATH dir: {dll_in_dir}")
                 return str(dll_in_dir)
 
-    # 3. Segger installation directories (Windows)
+    # 6. Segger installation directories (Windows)
     if sys.platform == "win32":
         segger_dirs = [
             Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "SEGGER" / "JLink",
@@ -66,6 +125,12 @@ def find_jlink_dll() -> Optional[str]:
                 if d.is_dir() and "JLink" in d.name:
                     segger_dirs.append(d)
 
+        program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")) / "SEGGER"
+        if program_files_x86.exists():
+            for d in program_files_x86.iterdir():
+                if d.is_dir() and "JLink" in d.name:
+                    segger_dirs.append(d)
+
         for segger_dir in segger_dirs:
             if segger_dir.exists():
                 dll_path = segger_dir / dll_name
@@ -73,7 +138,7 @@ def find_jlink_dll() -> Optional[str]:
                     logger.info(f"Found JLink DLL in Segger dir: {dll_path}")
                     return str(dll_path)
 
-    # 4. System PATH directories
+    # 7. System PATH directories
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
     for path_dir in path_dirs:
         if path_dir:
@@ -82,19 +147,15 @@ def find_jlink_dll() -> Optional[str]:
                 logger.info(f"Found JLink DLL in PATH: {dll_path}")
                 return str(dll_path)
 
-    # 5. Next to this script file
-    script_dir = Path(__file__).parent.parent.parent.parent.parent
-    dll_in_root = script_dir / "dll" / dll_name
-    if dll_in_root.exists():
-        logger.info(f"Found JLink DLL in project dll dir: {dll_in_root}")
-        return str(dll_in_root)
-
-    dll_in_root2 = script_dir / dll_name
-    if dll_in_root2.exists():
-        logger.info(f"Found JLink DLL in project root: {dll_in_root2}")
-        return str(dll_in_root2)
+    # 8. Next to the Python executable (for embedded Python)
+    python_dir = Path(sys.executable).parent
+    dll_in_python_dir = python_dir / dll_name
+    if dll_in_python_dir.exists():
+        logger.info(f"Found JLink DLL next to Python: {dll_in_python_dir}")
+        return str(dll_in_python_dir)
 
     logger.warning(f"JLink DLL ({dll_name}) not found!")
+    logger.warning(f"Searched: upload/={upload_dir.exists()}, project_root={project_root}")
     return None
 
 
@@ -156,7 +217,7 @@ class JLinkAdapter(JTAGAdapter):
         except ImportError:
             raise ImportError(
                 "pylink-square is not installed.\n"
-                "Install with: pip install pylink-square\n\n"
+                "Install with: uv pip install pylink-square\n\n"
                 "Also ensure JLink_x64.dll is available."
             )
 
@@ -186,20 +247,31 @@ class JLinkAdapter(JTAGAdapter):
             except (OSError, AttributeError):
                 pass  # os.add_dll_directory not available on older Python
 
+            # Try to preload DLL with ctypes to catch errors early
+            try:
+                ctypes.CDLL(dll_abs)
+                logger.info(f"DLL preloaded successfully: {dll_abs}")
+            except OSError as e:
+                logger.warning(f"DLL preload warning (may still work): {e}")
+
             logger.info(f"Using JLink DLL: {dll_abs}")
         else:
             raise FileNotFoundError(
                 "JLink_x64.dll not found!\n\n"
                 "Please do one of the following:\n"
-                "1. Set the DLL path in the UI adapter bar\n"
-                "2. Set JLINK_PATH environment variable\n"
-                "3. Copy JLink_x64.dll to the project directory\n"
+                "1. Copy JLink_x64.dll to the 'upload/' folder in the project directory\n"
+                "2. Set the DLL path in the UI adapter bar\n"
+                "3. Set JLINK_PATH environment variable\n"
                 "4. Install Segger J-Link software\n\n"
-                "The DLL can be found in your Segger J-Link installation directory."
+                f"Project root: {_get_project_root()}"
             )
 
-        # Create JLink instance
-        self._jlink = pylink.JLink()
+        # Create JLink instance with explicit DLL path
+        try:
+            self._jlink = pylink.JLink(lib=str(Path(self._dll_path).resolve()))
+        except TypeError:
+            # Older pylink-square versions don't support lib parameter
+            self._jlink = pylink.JLink()
 
         # Open connection
         try:
@@ -355,9 +427,9 @@ class JLinkAdapter(JTAGAdapter):
                 "error": (
                     "JLink_x64.dll not found!\n\n"
                     "Please do one of:\n"
-                    "1. Set DLL path in the adapter bar\n"
-                    "2. Set JLINK_PATH environment variable\n"
-                    "3. Copy JLink_x64.dll to the project directory\n"
+                    "1. Copy JLink_x64.dll to the 'upload/' folder\n"
+                    "2. Set DLL path in the adapter bar\n"
+                    "3. Set JLINK_PATH environment variable\n"
                     "4. Install Segger J-Link software"
                 ),
             }
