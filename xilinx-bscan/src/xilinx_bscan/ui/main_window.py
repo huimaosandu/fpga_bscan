@@ -1,34 +1,30 @@
 """
-Main Window - TopJTAG-style boundary scan UI with real-time waveform display.
+Main Window - TopJTag-style boundary scan UI.
 
 Layout:
-- Top: Toolbar (Connect, Instruction, Run/Stop auto-sampling)
-- Left: Pin definitions tree (right-click: Add to Waveform / Set 0 / Set 1 / Set High-Z)
-- Right: Dynamic waveform view (logic-analyzer style, auto-refreshes at sampling rate)
+- Top: Toolbar (Connect, Instruction, Run)
+- Left: Pin definitions tree
+- Right: Pin state view (table with drive controls for EXTEST)
 - Bottom: Log console
 """
 
 from __future__ import annotations
 
 import os
-import time
 import logging
 from pathlib import Path
 from typing import Optional
-from collections import deque
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QToolBar, QStatusBar, QTreeWidget, QTreeWidgetItem,
     QGroupBox, QLabel, QComboBox, QPushButton, QTextEdit, QFileDialog,
     QMessageBox, QProgressBar, QMenu, QSpinBox, QCheckBox,
-    QScrollArea, QSizePolicy, QLineEdit, QAbstractItemView,
+    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QScrollArea, QSizePolicy, QLineEdit,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRectF, QPointF
-from PyQt6.QtGui import (
-    QAction, QFont, QColor, QPen, QBrush, QPainter, QPainterPath,
-    QLinearGradient,
-)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer
+from PyQt6.QtGui import QAction, QFont, QColor
 
 from ..core.jtag import JTAGEngine
 from ..core.chain import JTAGChain, ChainDevice, decode_idcode
@@ -43,31 +39,18 @@ from ..operation.extest import ExtestOperation, ExtestResult
 
 logger = logging.getLogger(__name__)
 
-# ─── Frequency helpers ────────────────────────────────────────────────────────
+# ─── TCK Frequency Options ─────────────────────────────────────────────────
 
-FREQ_OPTIONS = [
-    ("1 Hz",       1),
-    ("50 Hz",      50),
-    ("100 Hz",     100),
-    ("500 Hz",     500),
-    ("1 kHz",      1_000),
-    ("5 kHz",      5_000),
-    ("10 kHz",     10_000),
-    ("100 kHz",    100_000),
-    ("500 kHz",    500_000),
-    ("1 MHz",      1_000_000),
-    ("5 MHz",      5_000_000),
-    ("10 MHz",     10_000_000),
-    ("15 MHz",     15_000_000),
+TCK_FREQ_OPTIONS = [
+    ("1 MHz",       1_000_000),
+    ("2 MHz",       2_000_000),
+    ("4 MHz",       4_000_000),
+    ("6 MHz",       6_000_000),
+    ("8 MHz",       8_000_000),
+    ("10 MHz",      10_000_000),
+    ("12 MHz",      12_000_000),
+    ("15 MHz",      15_000_000),
 ]
-
-SIGNAL_COLORS = [
-    "#2196F3", "#4CAF50", "#FF9800", "#E91E63",
-    "#9C27B0", "#00BCD4", "#FF5722", "#8BC34A",
-    "#3F51B5", "#CDDC39", "#795548", "#607D8B",
-]
-
-MAX_WAVEFORM_SAMPLES = 500  # max data points kept per signal
 
 
 # ─── Worker Thread ───────────────────────────────────────────────────────────
@@ -103,235 +86,123 @@ class JTAGWorker(QThread):
             self.error_occurred.emit(str(e))
 
 
-# ─── Signal Data Model ───────────────────────────────────────────────────────
+# ─── Pin Wave Row Widget ────────────────────────────────────────────────────
 
-class SignalData:
-    """Waveform data for one signal (pin)."""
+class PinWaveRow(QWidget):
+    """A row widget showing a pin name, current value, and drive controls (for EXTEST)."""
 
-    def __init__(self, name: str, port_name: str, color: str,
-                 is_output: bool = False):
-        self.name = name
-        self.port_name = port_name
-        self.color = color
-        self.is_output = is_output
-        # Drive state (for EXTEST)
-        self.drive_value: int = 0
-        self.drive_enabled: bool = False   # False = High-Z
-        # Captured waveform data: list of (sample_index, value)
-        # Only transitions are stored to save memory
-        self.transitions: list[tuple[int, int]] = [(0, 0)]
-        self.current_value: int = 0
-        self.last_sample_index: int = 0
-
-    def add_sample(self, sample_index: int, value: int):
-        """Record a sampled value. Only store transitions."""
-        self.last_sample_index = sample_index
-        if value != self.current_value:
-            self.transitions.append((sample_index, value))
-            self.current_value = value
-        # Trim old data
-        if len(self.transitions) > MAX_WAVEFORM_SAMPLES:
-            self.transitions = self.transitions[-(MAX_WAVEFORM_SAMPLES // 2):]
-
-    def add_drive_event(self, sample_index: int, value: int, enabled: bool):
-        """Record a drive state change (EXTEST) as a waveform transition."""
-        self.drive_value = value
-        self.drive_enabled = enabled
-        displayed_val = value if enabled else -1  # -1 = High-Z
-        self.add_sample(sample_index, displayed_val)
-
-    def get_value_at(self, sample_index: int) -> int:
-        """Get the signal value at a given sample index."""
-        val = 0
-        for t, v in self.transitions:
-            if t > sample_index:
-                break
-            val = v
-        return val
-
-
-# ─── Waveform Renderer Widget ────────────────────────────────────────────────
-
-class WaveformRenderer(QWidget):
-    """Custom widget that renders signal waveforms (logic analyzer style).
-
-    Dark background, colored square waves, signal names on left.
-    """
-
-    SIGNAL_HEIGHT = 36
-    NAME_WIDTH = 130
-    MARGIN_RIGHT = 20
-    MARGIN_TOP = 5
-    SEPARATOR_H = 1
-
-    def __init__(self, parent=None):
+    def __init__(self, port_name: str, pin_type: str, parent=None):
         super().__init__(parent)
-        self.signals: list[SignalData] = []
-        self.visible_samples = 100  # how many sample indices are visible
-        self.scroll_offset = 0      # sample index offset for scrolling
-        self.max_sample_index = 0
-        self.setMinimumSize(400, 200)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.port_name = port_name
+        self.pin_type = pin_type
+        self.has_output = pin_type in ("inout", "output3", "output2")
+        self._drive_value = 0
+        self._drive_enabled = False  # False = High-Z
 
-    def set_signals(self, signals: list[SignalData]):
-        self.signals = signals
-        h = max(200, len(signals) * (self.SIGNAL_HEIGHT + self.SEPARATOR_H) + self.MARGIN_TOP * 2)
-        self.setMinimumHeight(h)
-        self.update()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 1, 4, 1)
+        layout.setSpacing(4)
 
-    def scroll_to_latest(self, max_index: int):
-        """Auto-scroll to show the latest data."""
-        self.max_sample_index = max_index
-        self.scroll_offset = max(0, max_index - self.visible_samples)
-        self.update()
+        # Pin name
+        self._name_label = QLabel(port_name)
+        self._name_label.setFixedWidth(100)
+        self._name_label.setFont(QFont("Consolas", 9))
+        layout.addWidget(self._name_label)
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        # Pin type
+        self._type_label = QLabel(pin_type)
+        self._type_label.setFixedWidth(60)
+        self._type_label.setFont(QFont("Consolas", 8))
+        self._type_label.setStyleSheet("color: #888;")
+        layout.addWidget(self._type_label)
 
-        w = self.width()
-        h = self.height()
+        # Current value
+        self._value_label = QLabel("0")
+        self._value_label.setFixedWidth(20)
+        self._value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._value_label.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+        layout.addWidget(self._value_label)
 
-        # Dark background
-        p.fillRect(0, 0, w, h, QColor("#1a1a2e"))
+        # Drive controls (only for output pins)
+        if self.has_output:
+            self._btn_0 = QPushButton("0")
+            self._btn_0.setFixedWidth(28)
+            self._btn_0.setFixedHeight(22)
+            self._btn_0.clicked.connect(lambda: self._set_drive(0, True))
+            layout.addWidget(self._btn_0)
 
-        if not self.signals:
-            p.setPen(QColor("#666"))
-            p.setFont(QFont("Segoe UI", 12))
-            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter,
-                       "Right-click pins in Pin Definitions to add waveforms")
-            p.end()
+            self._btn_1 = QPushButton("1")
+            self._btn_1.setFixedWidth(28)
+            self._btn_1.setFixedHeight(22)
+            self._btn_1.clicked.connect(lambda: self._set_drive(1, True))
+            layout.addWidget(self._btn_1)
+
+            self._btn_z = QPushButton("Z")
+            self._btn_z.setFixedWidth(28)
+            self._btn_z.setFixedHeight(22)
+            self._btn_z.clicked.connect(lambda: self._set_drive(0, False))
+            layout.addWidget(self._btn_z)
+
+            self._drive_label = QLabel("High-Z")
+            self._drive_label.setFixedWidth(50)
+            self._drive_label.setFont(QFont("Consolas", 8))
+            self._drive_label.setStyleSheet("color: #e65100;")
+            layout.addWidget(self._drive_label)
+        else:
+            layout.addStretch()
+
+        self._update_style()
+
+    def _set_drive(self, value: int, enabled: bool):
+        self._drive_value = value
+        self._drive_enabled = enabled
+        self._update_style()
+
+    def _update_style(self):
+        if not self.has_output:
             return
-
-        wave_width = w - self.NAME_WIDTH - self.MARGIN_RIGHT
-        if wave_width < 50:
-            wave_width = 50
-
-        y = self.MARGIN_TOP
-
-        for sig in self.signals:
-            y_bot = y + self.SIGNAL_HEIGHT
-
-            # ── Signal name area (left) ──
-            p.fillRect(0, y, self.NAME_WIDTH, self.SIGNAL_HEIGHT, QColor("#16213e"))
-            p.setPen(QColor(sig.color))
-            p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-            # Truncate name if too long
-            display_name = sig.name if len(sig.name) <= 16 else sig.name[:14] + ".."
-            p.drawText(QRectF(4, y, self.NAME_WIDTH - 8, self.SIGNAL_HEIGHT),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       display_name)
-
-            # Current value badge
-            if sig.current_value == 1:
-                badge_color = QColor("#4CAF50")
-                badge_text = "1"
-            elif sig.current_value == 0:
-                badge_color = QColor("#2196F3")
-                badge_text = "0"
-            elif sig.current_value == -1:
-                badge_color = QColor("#9E9E9E")
-                badge_text = "Z"
+        # Reset button styles
+        for btn in [self._btn_0, self._btn_1, self._btn_z]:
+            btn.setStyleSheet("")
+        if self._drive_enabled:
+            if self._drive_value == 0:
+                self._btn_0.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold;")
+                self._drive_label.setText("Drive 0")
+                self._drive_label.setStyleSheet("color: #1565C0; font-weight: bold;")
             else:
-                badge_color = QColor("#666")
-                badge_text = "?"
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(badge_color)
-            p.drawRoundedRect(self.NAME_WIDTH - 30, y + 8, 22, 20, 3, 3)
-            p.setPen(QColor("#fff"))
-            p.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
-            p.drawText(QRectF(self.NAME_WIDTH - 30, y + 8, 22, 20),
-                       Qt.AlignmentFlag.AlignCenter, badge_text)
+                self._btn_1.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
+                self._drive_label.setText("Drive 1")
+                self._drive_label.setStyleSheet("color: #2E7D32; font-weight: bold;")
+        else:
+            self._btn_z.setStyleSheet("background-color: #9E9E9E; color: white; font-weight: bold;")
+            self._drive_label.setText("High-Z")
+            self._drive_label.setStyleSheet("color: #e65100;")
 
-            # ── Waveform area (right) ──
-            wave_x0 = self.NAME_WIDTH
-            p.fillRect(wave_x0, y, wave_width, self.SIGNAL_HEIGHT, QColor("#0f3460"))
+    @property
+    def drive_value(self) -> int:
+        return self._drive_value
 
-            # Draw grid lines (every 10 samples)
-            p.setPen(QPen(QColor(255, 255, 255, 20), 1))
-            px_per_sample = wave_width / max(self.visible_samples, 1)
-            for si in range(self.scroll_offset, self.scroll_offset + self.visible_samples + 1, 10):
-                gx = wave_x0 + (si - self.scroll_offset) * px_per_sample
-                if wave_x0 <= gx <= wave_x0 + wave_width:
-                    p.drawLine(int(gx), y, int(gx), y_bot)
+    @property
+    def drive_enabled(self) -> bool:
+        return self._drive_enabled
 
-            # Draw waveform
-            high_y = y + 6
-            low_y = y_bot - 6
-            mid_y = (high_y + low_y) / 2
-
-            pen = QPen(QColor(sig.color), 2)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-
-            path = QPainterPath()
-            first_point = True
-            prev_val = 0
-            prev_x = float(wave_x0)
-
-            for t_idx, val in sig.transitions:
-                sx = wave_x0 + (t_idx - self.scroll_offset) * px_per_sample
-                if sx < wave_x0:
-                    prev_val = val
-                    prev_x = float(wave_x0)
-                    continue
-                if sx > wave_x0 + wave_width:
-                    break
-
-                if val == -1:
-                    # High-Z → draw in the middle (dashed appearance)
-                    target_y = mid_y
-                elif val == 1:
-                    target_y = high_y
-                else:
-                    target_y = low_y
-
-                source_y = high_y if prev_val == 1 else (low_y if prev_val == 0 else mid_y)
-
-                if first_point:
-                    path.moveTo(prev_x, source_y)
-                    first_point = False
-
-                if prev_val != val:
-                    path.lineTo(sx, source_y)
-                    path.lineTo(sx, target_y)
-
-                prev_val = val
-                prev_x = sx
-
-            # Extend to right edge
-            final_y = high_y if prev_val == 1 else (low_y if prev_val == 0 else mid_y)
-            path.lineTo(float(wave_x0 + wave_width), final_y)
-
-            p.drawPath(path)
-
-            # Separator line
-            p.setPen(QPen(QColor(255, 255, 255, 30), 1))
-            p.drawLine(0, y_bot, w, y_bot)
-
-            y = y_bot + self.SEPARATOR_H
-
-        # Time axis at bottom
-        p.setPen(QColor("#888"))
-        p.setFont(QFont("Consolas", 7))
-        for si in range(self.scroll_offset, self.scroll_offset + self.visible_samples + 1, max(1, self.visible_samples // 5)):
-            gx = wave_x0 + (si - self.scroll_offset) * px_per_sample
-            if wave_x0 <= gx <= wave_x0 + wave_width:
-                p.drawLine(int(gx), y, int(gx), y + 5)
-                p.drawText(int(gx) - 15, y + 15, str(si))
-
-        p.end()
+    def set_value(self, val: int):
+        self._value_label.setText(str(val))
+        if val == 1:
+            self._value_label.setStyleSheet("color: #4CAF50; font-weight: bold;")
+        else:
+            self._value_label.setStyleSheet("color: #2196F3; font-weight: bold;")
 
 
 # ─── Main Window ─────────────────────────────────────────────────────────────
 
 class MainWindow(QMainWindow):
-    """Main application window - TopJTAG Probe style with real-time waveform."""
+    """Main application window - TopJTag Probe style."""
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Xilinx FPGA Boundary Scan Tool")
-        self.setMinimumSize(1280, 800)
+        self.setMinimumSize(1100, 700)
 
         # State
         self._engine: Optional[JTAGEngine] = None
@@ -340,15 +211,7 @@ class MainWindow(QMainWindow):
         self._current_bsdl: Optional[BSDLModel] = None
         self._extest_pin_groups: dict = {}
         self._extest_current_bsdl: Optional[BSDLModel] = None
-
-        # Waveform state
-        self._wave_signals: dict[str, SignalData] = {}   # port_name -> SignalData
-        self._wave_signal_list: list[SignalData] = []     # ordered list for renderer
-        self._sample_counter: int = 0
-        self._auto_sampling: bool = False
-        self._auto_sample_timer = QTimer(self)
-        self._auto_sample_timer.timeout.connect(self._on_auto_sample_tick)
-        self._color_index: int = 0
+        self._pin_rows: dict[str, PinWaveRow] = {}
 
         # Setup UI
         self._setup_ui()
@@ -375,7 +238,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._create_left_panel())
         splitter.addWidget(self._create_right_panel())
-        splitter.setSizes([280, 800])
+        splitter.setSizes([280, 700])
         main_layout.addWidget(splitter, 1)
 
         # Log
@@ -408,9 +271,9 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("TCK Freq:"))
         self._freq_combo = QComboBox()
-        for label, _ in FREQ_OPTIONS:
+        for label, _ in TCK_FREQ_OPTIONS:
             self._freq_combo.addItem(label)
-        self._freq_combo.setCurrentIndex(9)  # default 1 MHz
+        self._freq_combo.setCurrentIndex(0)  # default 1 MHz
         layout.addWidget(self._freq_combo)
 
         self._connect_btn = QPushButton("Connect")
@@ -425,28 +288,12 @@ class MainWindow(QMainWindow):
         self._instruction_combo.addItems(["SAMPLE", "EXTEST", "INTEST", "BYPASS"])
         layout.addWidget(self._instruction_combo)
 
-        # Single run
-        self._run_once_btn = QPushButton("▶ Run Once")
-        self._run_once_btn.setFixedWidth(90)
-        self._run_once_btn.setEnabled(False)
-        self._run_once_btn.clicked.connect(self._on_run_once)
-        layout.addWidget(self._run_once_btn)
-
-        # Auto-sampling start/stop
-        self._auto_sample_btn = QPushButton("▶▶ Start Auto")
-        self._auto_sample_btn.setFixedWidth(110)
-        self._auto_sample_btn.setEnabled(False)
-        self._auto_sample_btn.setToolTip("Start continuous sampling at selected rate")
-        self._auto_sample_btn.clicked.connect(self._on_toggle_auto_sample)
-        layout.addWidget(self._auto_sample_btn)
-
-        # Sample interval (for auto-sampling UI refresh)
-        layout.addWidget(QLabel("Interval:"))
-        self._interval_combo = QComboBox()
-        for ms in [50, 100, 200, 500, 1000, 2000]:
-            self._interval_combo.addItem(f"{ms} ms")
-        self._interval_combo.setCurrentIndex(2)  # 200ms default
-        layout.addWidget(self._interval_combo)
+        # Run button
+        self._run_btn = QPushButton("▶ Run")
+        self._run_btn.setFixedWidth(80)
+        self._run_btn.setEnabled(False)
+        self._run_btn.clicked.connect(self._on_run)
+        layout.addWidget(self._run_btn)
 
         self._on_adapter_type_changed(0)
         return bar
@@ -505,18 +352,12 @@ class MainWindow(QMainWindow):
         self._pin_tree = QTreeWidget()
         self._pin_tree.setHeaderLabels(["Port", "Pin", "Type"])
         self._pin_tree.setAlternatingRowColors(True)
-        self._pin_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._pin_tree.customContextMenuRequested.connect(self._on_pin_tree_context_menu)
         pin_layout.addWidget(self._pin_tree)
-
-        add_all_btn = QPushButton("Add All I/O to Waveform")
-        add_all_btn.clicked.connect(self._on_add_all_io)
-        pin_layout.addWidget(add_all_btn)
 
         layout.addWidget(pin_group, 1)
         return panel
 
-    # ─── Right Panel: Waveform View ───────────────────────────────────────
+    # ─── Right Panel: Pin State / Waveform View ───────────────────────────
 
     def _create_right_panel(self) -> QWidget:
         panel = QWidget()
@@ -525,22 +366,18 @@ class MainWindow(QMainWindow):
 
         # Control bar
         ctrl = QHBoxLayout()
-        ctrl.addWidget(QLabel("Waveform View"))
-        ctrl.addStretch()
+        ctrl.addWidget(QLabel("Pin States"))
 
-        self._clear_wave_btn = QPushButton("Clear Waveform")
-        self._clear_wave_btn.clicked.connect(self._on_clear_waveform)
-        ctrl.addWidget(self._clear_wave_btn)
+        self._add_pins_btn = QPushButton("Add All I/O Pins")
+        self._add_pins_btn.setEnabled(False)
+        self._add_pins_btn.clicked.connect(self._on_add_all_pins)
+        ctrl.addWidget(self._add_pins_btn)
 
-        self._zoom_in_btn = QPushButton("Zoom +")
-        self._zoom_in_btn.clicked.connect(lambda: self._zoom_waveform(0.7))
-        ctrl.addWidget(self._zoom_in_btn)
+        self._clear_pins_btn = QPushButton("Clear")
+        self._clear_pins_btn.clicked.connect(self._on_clear_pins)
+        ctrl.addWidget(self._clear_pins_btn)
 
-        self._zoom_out_btn = QPushButton("Zoom -")
-        self._zoom_out_btn.clicked.connect(lambda: self._zoom_waveform(1.4))
-        ctrl.addWidget(self._zoom_out_btn)
-
-        # Batch controls for EXTEST
+        # EXTEST batch controls
         self._all_highz_btn = QPushButton("All High-Z")
         self._all_highz_btn.setEnabled(False)
         self._all_highz_btn.clicked.connect(lambda: self._set_all_drive(False, 0))
@@ -556,18 +393,18 @@ class MainWindow(QMainWindow):
         self._all_high_btn.clicked.connect(lambda: self._set_all_drive(True, 1))
         ctrl.addWidget(self._all_high_btn)
 
-        # Sample counter display
-        self._sample_count_label = QLabel("Samples: 0")
-        self._sample_count_label.setStyleSheet("font-weight: bold;")
-        ctrl.addWidget(self._sample_count_label)
-
+        ctrl.addStretch()
         layout.addLayout(ctrl)
 
-        # Waveform renderer inside a scroll area
-        self._waveform_renderer = WaveformRenderer()
+        # Scroll area for pin rows
+        self._pins_container = QWidget()
+        self._pins_layout = QVBoxLayout(self._pins_container)
+        self._pins_layout.setContentsMargins(0, 0, 0, 0)
+        self._pins_layout.setSpacing(1)
+        self._pins_layout.addStretch()
 
         scroll = QScrollArea()
-        scroll.setWidget(self._waveform_renderer)
+        scroll.setWidget(self._pins_container)
         scroll.setWidgetResizable(True)
         layout.addWidget(scroll, 1)
 
@@ -632,7 +469,7 @@ class MainWindow(QMainWindow):
         self._instruction_combo.currentIndexChanged.connect(lambda i: self._tb_instr_combo.setCurrentIndex(i))
         toolbar.addWidget(self._tb_instr_combo)
         self._tb_run_btn = QPushButton("▶ Run"); self._tb_run_btn.setEnabled(False)
-        self._tb_run_btn.clicked.connect(self._on_run_once); toolbar.addWidget(self._tb_run_btn)
+        self._tb_run_btn.clicked.connect(self._on_run); toolbar.addWidget(self._tb_run_btn)
         toolbar.addSeparator()
         a3 = QAction("Export", self); a3.triggered.connect(self._on_export); toolbar.addAction(a3)
 
@@ -678,8 +515,8 @@ class MainWindow(QMainWindow):
 
     def _get_freq_hz(self) -> int:
         idx = self._freq_combo.currentIndex()
-        if 0 <= idx < len(FREQ_OPTIONS):
-            return FREQ_OPTIONS[idx][1]
+        if 0 <= idx < len(TCK_FREQ_OPTIONS):
+            return TCK_FREQ_OPTIONS[idx][1]
         return 1_000_000
 
     def _connect(self):
@@ -709,9 +546,9 @@ class MainWindow(QMainWindow):
             self._connect_btn.setStyleSheet("background-color: #ffcdd2; border: 1px solid #e57373;")
             self._adapter_status.setText(f"Adapter: Connected ({adapter_type})")
             self._status_label.setText("Connected.")
-            self._run_once_btn.setEnabled(True)
+            self._run_btn.setEnabled(True)
             self._tb_run_btn.setEnabled(True)
-            self._auto_sample_btn.setEnabled(True)
+            self._add_pins_btn.setEnabled(True)
             self._all_highz_btn.setEnabled(True)
             self._all_low_btn.setEnabled(True)
             self._all_high_btn.setEnabled(True)
@@ -722,13 +559,12 @@ class MainWindow(QMainWindow):
             self._log(f"ERROR: {e}")
 
     def _disconnect(self):
-        self._stop_auto_sample()
         if self._engine: self._engine.disconnect()
         self._engine = None; self._adapter = None
         self._connect_btn.setText("Connect"); self._connect_btn.setStyleSheet("")
         self._adapter_status.setText("Adapter: Not connected")
-        self._run_once_btn.setEnabled(False); self._tb_run_btn.setEnabled(False)
-        self._auto_sample_btn.setEnabled(False)
+        self._run_btn.setEnabled(False); self._tb_run_btn.setEnabled(False)
+        self._add_pins_btn.setEnabled(False)
         self._all_highz_btn.setEnabled(False); self._all_low_btn.setEnabled(False); self._all_high_btn.setEnabled(False)
         self._log("Disconnected.")
 
@@ -790,10 +626,10 @@ class MainWindow(QMainWindow):
             self._log(f"BSDL error: {e}")
 
     # ═══════════════════════════════════════════════════════════════════════
-    # Run / Auto-Sample
+    # Run Operations
     # ═══════════════════════════════════════════════════════════════════════
 
-    def _on_run_once(self):
+    def _on_run(self):
         """Execute one SAMPLE or EXTEST cycle."""
         if not self._engine or not self._engine.is_connected:
             QMessageBox.warning(self, "Not Connected", "Connect first."); return
@@ -809,49 +645,6 @@ class MainWindow(QMainWindow):
         else:
             self._log("BYPASS - no operation.")
 
-    def _on_toggle_auto_sample(self):
-        if self._auto_sampling:
-            self._stop_auto_sample()
-        else:
-            self._start_auto_sample()
-
-    def _start_auto_sample(self):
-        if not self._engine or not self._engine.is_connected:
-            QMessageBox.warning(self, "Not Connected", "Connect first."); return
-        if not self._current_bsdl:
-            QMessageBox.warning(self, "No BSDL", "Load BSDL first."); return
-        # Set JTAG TCK frequency
-        freq_hz = self._get_freq_hz()
-        try:
-            self._adapter.set_frequency(freq_hz)
-        except Exception:
-            pass
-        # Get interval
-        interval_ms = int(self._interval_combo.currentText().replace(" ms", ""))
-        self._auto_sampling = True
-        self._auto_sample_btn.setText("⏹ Stop Auto")
-        self._auto_sample_btn.setStyleSheet("background-color: #ffcdd2; font-weight: bold;")
-        self._auto_sample_timer.start(interval_ms)
-        instr = self._instruction_combo.currentText()
-        self._log(f"Auto-sampling started: {instr} @ {interval_ms}ms interval, TCK={freq_hz} Hz")
-
-    def _stop_auto_sample(self):
-        self._auto_sampling = False
-        self._auto_sample_timer.stop()
-        self._auto_sample_btn.setText("▶▶ Start Auto")
-        self._auto_sample_btn.setStyleSheet("")
-        self._log("Auto-sampling stopped.")
-
-    def _on_auto_sample_tick(self):
-        """Timer tick: run one SAMPLE or EXTEST cycle."""
-        if self._worker and self._worker.isRunning():
-            return  # skip if previous operation still running
-        instr = self._instruction_combo.currentText()
-        if instr == "SAMPLE":
-            self._run_sample()
-        elif instr == "EXTEST":
-            self._run_extest()
-
     def _run_sample(self):
         if self._worker and self._worker.isRunning():
             return
@@ -863,7 +656,7 @@ class MainWindow(QMainWindow):
     def _run_extest(self):
         if self._worker and self._worker.isRunning():
             return
-        bsr_data = self._build_bsr_from_waveform()
+        bsr_data = self._build_bsr_from_pins()
         # Ensure BSDL loaded
         if self._engine.chain is None: self._engine.detect_chain()
         for d in self._engine.chain.devices:
@@ -875,24 +668,24 @@ class MainWindow(QMainWindow):
         self._worker.error_occurred.connect(self._on_operation_error)
         self._worker.start()
 
-    def _build_bsr_from_waveform(self) -> list[int]:
+    def _build_bsr_from_pins(self) -> list[int]:
         bsdl = self._current_bsdl
         if not bsdl: return []
         bsr_data = JTAGEngine._build_safe_bsr(bsdl)
-        for port_name, sig in self._wave_signals.items():
+        for port_name, row in self._pin_rows.items():
             cells = self._extest_pin_groups.get(port_name)
             if not cells: continue
             ctrl_cell = cells["control"]; out_cell = cells["output"]
             if ctrl_cell and out_cell:
-                bsr_data[out_cell.index] = sig.drive_value
-                if sig.drive_enabled:
+                bsr_data[out_cell.index] = row.drive_value
+                if row.drive_enabled:
                     bsr_data[ctrl_cell.index] = 1 - (ctrl_cell.safe_value if ctrl_cell.safe_value is not None else 1)
                 else:
                     bsr_data[ctrl_cell.index] = ctrl_cell.safe_value if ctrl_cell.safe_value is not None else 1
         return bsr_data
 
     # ═══════════════════════════════════════════════════════════════════════
-    # Pin Tree & Waveform Management
+    # Pin Tree & Pin State Management
     # ═══════════════════════════════════════════════════════════════════════
 
     def _update_pin_tree(self, bsdl: BSDLModel):
@@ -924,112 +717,38 @@ class MainWindow(QMainWindow):
         self._pin_tree.resizeColumnToContents(0)
         self._log(f"Pin tree: {self._pin_tree.topLevelItemCount()} pins")
 
-    def _on_pin_tree_context_menu(self, position):
-        item = self._pin_tree.itemAt(position)
-        if not item: return
-        port_name = item.text(0)
-        pin_type = item.text(2)
-        has_output = pin_type in ("inout", "output3", "output2")
-
-        menu = QMenu(self)
-        add_action = menu.addAction("➕ Add to Waveform")
-        remove_action = menu.addAction("➖ Remove from Waveform")
-        menu.addSeparator()
-
-        # EXTEST controls
-        set_0_action = None; set_1_action = None; set_hz_action = None
-        if has_output:
-            set_0_action = menu.addAction("🔽 Set to 0 (Drive Low)")
-            set_1_action = menu.addAction("🔼 Set to 1 (Drive High)")
-            set_hz_action = menu.addAction("⛔ Set to High-Z")
-
-        action = menu.exec(self._pin_tree.mapToGlobal(position))
-
-        if action == add_action:
-            self._add_signal_to_waveform(port_name)
-        elif action == remove_action:
-            self._remove_signal_from_waveform(port_name)
-        elif action == set_0_action and has_output:
-            self._set_pin_drive(port_name, value=0, enabled=True)
-        elif action == set_1_action and has_output:
-            self._set_pin_drive(port_name, value=1, enabled=True)
-        elif action == set_hz_action and has_output:
-            self._set_pin_drive(port_name, value=0, enabled=False)
-
-    def _next_color(self) -> str:
-        c = SIGNAL_COLORS[self._color_index % len(SIGNAL_COLORS)]
-        self._color_index += 1
-        return c
-
-    def _add_signal_to_waveform(self, port_name: str):
-        if port_name in self._wave_signals:
-            self._log(f"'{port_name}' already in waveform")
-            return
-        if port_name not in self._extest_pin_groups: return
-        cells = self._extest_pin_groups[port_name]
-        has_out = cells["output"] is not None
-        bsdl = self._extest_current_bsdl
-        pin = bsdl.get_pin_for_cell((cells["output"] or cells["input"]).index) or ""
-        sig = SignalData(port_name, port_name, self._next_color(), is_output=has_out)
-        sig.name = port_name
-        self._wave_signals[port_name] = sig
-        self._wave_signal_list.append(sig)
-        self._refresh_waveform()
-        self._log(f"Added '{port_name}' to waveform")
-
-    def _remove_signal_from_waveform(self, port_name: str):
-        if port_name not in self._wave_signals: return
-        sig = self._wave_signals.pop(port_name)
-        self._wave_signal_list.remove(sig)
-        self._refresh_waveform()
-        self._log(f"Removed '{port_name}' from waveform")
-
-    def _on_add_all_io(self):
+    def _on_add_all_pins(self):
+        """Add all I/O pins to the pin state view."""
         if not self._current_bsdl: return
         count = 0
         for port_name, cells in self._extest_pin_groups.items():
-            has_out = cells["output"] is not None
-            has_in = cells["input"] is not None
-            if has_out or has_in:
-                if port_name not in self._wave_signals:
-                    self._add_signal_to_waveform(port_name)
+            if port_name not in self._pin_rows:
+                has_out = cells["output"] is not None
+                has_in = cells["input"] is not None
+                if has_out or has_in:
+                    ct = "inout" if has_out and has_in else ("output3" if has_out else "input")
+                    self._add_pin_row(port_name, ct)
                     count += 1
-        self._log(f"Added {count} I/O pins to waveform")
+        self._log(f"Added {count} pins to view")
 
-    def _set_pin_drive(self, port_name: str, value: int, enabled: bool):
-        sig = self._wave_signals.get(port_name)
-        if sig and sig.is_output:
-            sig.drive_value = value
-            sig.drive_enabled = enabled
-            # Record as waveform event
-            sig.add_drive_event(self._sample_counter, value if enabled else -1, enabled)
-            self._refresh_waveform()
-            state = f"Drive {'HIGH' if value else 'LOW'}" if enabled else "High-Z"
-            self._log(f"{port_name}: {state}")
+    def _add_pin_row(self, port_name: str, pin_type: str):
+        if port_name in self._pin_rows: return
+        row = PinWaveRow(port_name, pin_type)
+        self._pin_rows[port_name] = row
+        # Insert before the stretch
+        self._pins_layout.insertWidget(self._pins_layout.count() - 1, row)
+
+    def _on_clear_pins(self):
+        for row in self._pin_rows.values():
+            row.setParent(None); row.deleteLater()
+        self._pin_rows.clear()
 
     def _set_all_drive(self, enabled: bool, value: int):
-        for sig in self._wave_signals.values():
-            if sig.is_output:
-                sig.drive_value = value; sig.drive_enabled = enabled
-                sig.add_drive_event(self._sample_counter, value if enabled else -1, enabled)
-        self._refresh_waveform()
-
-    def _refresh_waveform(self):
-        self._waveform_renderer.set_signals(self._wave_signal_list)
-        self._waveform_renderer.scroll_to_latest(self._sample_counter)
-
-    def _zoom_waveform(self, factor: float):
-        new_vis = max(10, min(2000, int(self._waveform_renderer.visible_samples * factor)))
-        self._waveform_renderer.visible_samples = new_vis
-        self._refresh_waveform()
-
-    def _on_clear_waveform(self):
-        self._sample_counter = 0
-        for sig in self._wave_signals.values():
-            sig.transitions = [(0, 0)]; sig.current_value = 0
-        self._sample_count_label.setText("Samples: 0")
-        self._refresh_waveform()
-        self._log("Waveform cleared")
+        for row in self._pin_rows.values():
+            if row.has_output:
+                row._set_drive(value, enabled)
+        state = f"Drive {'HIGH' if value else 'LOW'}" if enabled else "High-Z"
+        self._log(f"All outputs: {state}")
 
     # ═══════════════════════════════════════════════════════════════════════
     # Result Handlers
@@ -1061,34 +780,29 @@ class MainWindow(QMainWindow):
             self._log(f"Chain: {n} device(s)")
 
     def _on_sample_result(self, result: SampleResult):
-        self._sample_counter += 1
-        # Update waveform signals with captured values
+        # Update pin rows with captured values
         for ps in result.pin_states:
             pn = ps.get("port_name", "")
-            if pn in self._wave_signals:
+            if pn in self._pin_rows:
                 val = ps.get("bit_value", 0)
-                self._wave_signals[pn].add_sample(self._sample_counter, val)
-        self._sample_count_label.setText(f"Samples: {self._sample_counter}")
-        self._refresh_waveform()
-        self._status_label.setText(f"SAMPLE #{self._sample_counter}: {len(result.pin_states)} pins")
+                self._pin_rows[pn].set_value(val)
+        self._status_label.setText(f"SAMPLE: {len(result.pin_states)} pins captured")
+        self._log(f"SAMPLE complete: {len(result.pin_states)} pin states")
 
     def _on_extest_result(self, result: ExtestResult):
-        self._sample_counter += 1
-        # Update waveform with captured input values
+        # Update pin rows with captured input values
         for pn, cells in self._extest_pin_groups.items():
-            if pn not in self._wave_signals: continue
+            if pn not in self._pin_rows: continue
             in_cell = cells["input"]
             if in_cell and in_cell.index < len(result.bsr_bits_out):
                 val = result.bsr_bits_out[in_cell.index]
-                self._wave_signals[pn].add_sample(self._sample_counter, val)
-        self._sample_count_label.setText(f"Samples: {self._sample_counter}")
-        self._refresh_waveform()
-        self._status_label.setText(f"EXTEST #{self._sample_counter}: {len(result.pin_states)} pins")
+                self._pin_rows[pn].set_value(val)
+        self._status_label.setText(f"EXTEST: {len(result.pin_states)} pins captured")
+        self._log(f"EXTEST complete: {len(result.pin_states)} pin states")
 
     def _on_operation_error(self, msg: str):
         self._log(f"ERROR: {msg}")
-        if not self._auto_sampling:
-            QMessageBox.critical(self, "Error", msg)
+        QMessageBox.critical(self, "Error", msg)
 
     # ═══════════════════════════════════════════════════════════════════════
     # BSR / Export / Logging
@@ -1106,9 +820,8 @@ class MainWindow(QMainWindow):
                 for i in range(self._chain_tree.topLevelItemCount()):
                     it = self._chain_tree.topLevelItem(i)
                     f.write(f"  {it.text(0)}: {it.text(1)} (IR={it.text(2)})\n")
-                f.write(f"\nTotal samples: {self._sample_counter}\n")
-                for sig in self._wave_signal_list:
-                    f.write(f"\n{sig.name}: current={sig.current_value}, drive={'ON' if sig.drive_enabled else 'High-Z'} val={sig.drive_value}\n")
+                for pn, row in self._pin_rows.items():
+                    f.write(f"  {pn}: value={row._value_label.text()}, drive={'ON' if row.drive_enabled else 'High-Z'} val={row.drive_value}\n")
             self._log(f"Exported to: {fp}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
@@ -1122,7 +835,6 @@ class MainWindow(QMainWindow):
             self._pending_logs.append(message)
 
     def closeEvent(self, event):
-        self._stop_auto_sample()
         if self._engine and self._engine.is_connected: self._engine.disconnect()
         event.accept()
 
