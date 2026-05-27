@@ -145,21 +145,33 @@ class MainWindow(QMainWindow):
         # Adapter type
         layout.addWidget(QLabel("Adapter:"))
         self._adapter_combo = QComboBox()
-        self._adapter_combo.addItems(["FTDI (pyftdi)", "J-Link", "FTDI (ftd2xx)"])
+        self._adapter_combo.addItems(["J-Link", "FTDI (pyftdi)", "FTDI (ftd2xx)"])
         self._adapter_combo.setToolTip("Select JTAG adapter type")
+        self._adapter_combo.currentIndexChanged.connect(self._on_adapter_type_changed)
         layout.addWidget(self._adapter_combo)
 
         # Connection string
         layout.addWidget(QLabel("URL/Serial:"))
         self._adapter_url = QComboBox()
         self._adapter_url.setEditable(True)
-        self._adapter_url.addItems([
-            "ftdi://ftdi:2232/1",
-            "ftdi://ftdi:4232/1",
-            "ftdi://ftdi:232h/1",
-        ])
-        self._adapter_url.setToolTip("Adapter URL or serial number")
+        self._adapter_url.setToolTip("Adapter URL or serial number (leave empty for auto-detect)")
         layout.addWidget(self._adapter_url, 1)
+
+        # DLL Path (for J-Link / ftd2xx)
+        layout.addWidget(QLabel("DLL:"))
+        self._dll_path_combo = QComboBox()
+        self._dll_path_combo.setEditable(True)
+        self._dll_path_combo.setToolTip("Path to JLink_x64.dll (leave empty for auto-detect)")
+        self._dll_path_combo.setPlaceholderText("Auto-detect or select DLL...")
+        self._dll_path_combo.setMinimumWidth(200)
+        layout.addWidget(self._dll_path_combo, 1)
+
+        # Browse DLL button
+        self._dll_browse_btn = QPushButton("📁")
+        self._dll_browse_btn.setFixedWidth(36)
+        self._dll_browse_btn.setToolTip("Browse for DLL file")
+        self._dll_browse_btn.clicked.connect(self._on_browse_dll)
+        layout.addWidget(self._dll_browse_btn)
 
         # Frequency
         layout.addWidget(QLabel("Freq:"))
@@ -175,12 +187,22 @@ class MainWindow(QMainWindow):
         self._connect_btn.clicked.connect(self._on_connect)
         layout.addWidget(self._connect_btn)
 
+        # Check DLL button
+        check_dll_btn = QPushButton("🔍")
+        check_dll_btn.setFixedWidth(36)
+        check_dll_btn.setToolTip("Check if DLL is found")
+        check_dll_btn.clicked.connect(self._on_check_dll)
+        layout.addWidget(check_dll_btn)
+
         # Refresh devices
         refresh_btn = QPushButton("🔄")
         refresh_btn.setFixedWidth(40)
         refresh_btn.setToolTip("Refresh device list")
         refresh_btn.clicked.connect(self._on_refresh_devices)
         layout.addWidget(refresh_btn)
+
+        # Initialize adapter type
+        self._on_adapter_type_changed(0)
 
         return bar
 
@@ -560,7 +582,8 @@ class MainWindow(QMainWindow):
                 self._adapter = FTDIAdapter(url=url)
             elif "J-Link" in adapter_type:
                 serial = url if url and not url.startswith("ftdi://") else None
-                self._adapter = JLinkAdapter(serial_no=serial)
+                dll_path = self._dll_path_combo.currentText().strip() or None
+                self._adapter = JLinkAdapter(serial_no=serial, dll_path=dll_path)
             elif "ftd2xx" in adapter_type:
                 try:
                     from ..adapter.ftd2xx_adapter import FTD2XXAdapter
@@ -620,6 +643,93 @@ class MainWindow(QMainWindow):
         self._extest_execute_custom_btn.setEnabled(False)
 
         self._log("Disconnected from adapter.")
+
+    def _on_adapter_type_changed(self, index: int):
+        """Handle adapter type change - update URL hints and DLL visibility."""
+        adapter_type = self._adapter_combo.currentText()
+
+        # Update URL/Serial placeholder suggestions
+        self._adapter_url.clear()
+        if "J-Link" in adapter_type:
+            self._adapter_url.setPlaceholderText("J-Link serial number (leave empty for auto-detect)")
+            self._dll_path_combo.setPlaceholderText("Path to JLink_x64.dll (leave empty for auto-detect)")
+        elif "pyftdi" in adapter_type:
+            self._adapter_url.addItems([
+                "ftdi://ftdi:2232/1",
+                "ftdi://ftdi:4232/1",
+                "ftdi://ftdi:232h/1",
+            ])
+            self._adapter_url.setPlaceholderText("FTDI device URL")
+            self._dll_path_combo.setPlaceholderText("Not needed for pyftdi")
+        elif "ftd2xx" in adapter_type:
+            self._adapter_url.setPlaceholderText("FTDI device index (0, 1, ...)")
+            self._dll_path_combo.setPlaceholderText("Path to ftd2xx.dll (leave empty for auto-detect)")
+
+        # Auto-detect DLL if J-Link selected
+        if "J-Link" in adapter_type:
+            from ..adapter.jlink_adapter import find_jlink_dll
+            dll = find_jlink_dll()
+            if dll:
+                self._dll_path_combo.setCurrentText(dll)
+                self._log(f"Auto-detected JLink DLL: {dll}")
+            else:
+                self._log("JLink DLL not found. Please set DLL path manually.")
+
+    def _on_browse_dll(self):
+        """Browse for DLL file."""
+        adapter_type = self._adapter_combo.currentText()
+        if "J-Link" in adapter_type:
+            dll_name = "JLink_x64.dll"
+            filter_str = "JLink DLL (JLink_x64.dll JLinkARM.dll);;All Files (*.dll)"
+        elif "ftd2xx" in adapter_type:
+            dll_name = "ftd2xx.dll"
+            filter_str = "FTDI DLL (ftd2xx.dll);;All Files (*.dll)"
+        else:
+            dll_name = ""
+            filter_str = "DLL Files (*.dll);;All Files (*)"
+
+        filepath, _ = QFileDialog.getOpenFileName(
+            self, f"Select {dll_name}", "", filter_str
+        )
+        if filepath:
+            self._dll_path_combo.setCurrentText(filepath)
+            self._log(f"DLL path set: {filepath}")
+
+    def _on_check_dll(self):
+        """Check if the required DLL is available."""
+        adapter_type = self._adapter_combo.currentText()
+
+        if "J-Link" in adapter_type:
+            from ..adapter.jlink_adapter import JLinkAdapter
+            result = JLinkAdapter.check_dll_available()
+            if result["found"]:
+                self._dll_path_combo.setCurrentText(result["path"])
+                QMessageBox.information(
+                    self, "DLL Found ✅",
+                    f"JLink_x64.dll found:\n{result['path']}"
+                )
+            else:
+                QMessageBox.warning(
+                    self, "DLL Not Found ❌",
+                    result["error"]
+                )
+        elif "ftd2xx" in adapter_type:
+            try:
+                import ftd2xx
+                QMessageBox.information(self, "ftd2xx ✅", "ftd2xx package is available.")
+            except ImportError:
+                QMessageBox.warning(
+                    self, "ftd2xx Not Found ❌",
+                    "ftd2xx package is not installed.\n"
+                    "Install with: pip install ftd2xx\n\n"
+                    "Or use the pyftdi adapter instead (no DLL needed)."
+                )
+        else:
+            QMessageBox.information(
+                self, "No DLL Needed ✅",
+                "pyftdi adapter does not require any DLL.\n"
+                "It uses libusb which is cross-platform."
+            )
 
     def _on_refresh_devices(self):
         """Refresh available adapter devices."""

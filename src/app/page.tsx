@@ -749,13 +749,21 @@ cd xilinx-bscan
 # 使用uv创建虚拟环境并安装依赖
 uv sync
 
-# 可选: 安装ftd2xx支持 (仅Windows)
+# 可选: 安装ftd2xx支持 (仅Windows, 仅FTDI适配器需要)
 uv sync --extra ftd2xx
 
-# 确保系统已安装libusb (pyftdi依赖)
+# ⚠️ J-Link用户: 将JLink_x64.dll放到项目目录或设置路径
+# 方式1: 复制DLL到项目根目录
+#    copy "你的JLink安装路径\\JLink_x64.dll" .
+# 方式2: 设置环境变量
+#    set JLINK_PATH=E:\\Segger\\JLink_V796
+# 方式3: 在GUI中手动选择DLL路径 (推荐!)
+
+# ⚠️ FTDI(pyftdi)用户: 需要安装libusb
 # Ubuntu/Debian: sudo apt install libusb-1.0-0-dev
 # macOS: brew install libusb
-# Windows: 下载libusb驱动 (Zadig工具)`} />
+# Windows: 下载libusb驱动 (Zadig工具)
+# J-Link用户不需要安装libusb!`} />
               </div>
 
               <div>
@@ -771,12 +779,12 @@ uv run python -m xilinx_bscan.main`} />
                 <h3 className="font-bold text-lg mb-2">3. 使用步骤</h3>
                 <div className="space-y-3">
                   {[
-                    { step: "1", title: "连接适配器", desc: "选择适配器类型(FTDI/J-Link)，设置URL和频率，点击Connect" },
-                    { step: "2", title: "加载BSDL", desc: "点击Load BSDL，选择xc7z020_clg400.bsdl文件" },
-                    { step: "3", title: "读取IDCODE", desc: "点击Read IDCODE检测链上设备，或Dual-TAP IDCODE读取Zynq双TAP" },
-                    { step: "4", title: "SAMPLE", desc: "点击SAMPLE捕获当前引脚状态(非侵入式)" },
-                    { step: "5", title: "EXTEST", desc: "点击EXTEST(Safe)安全模式测试，或在EXTEST Control标签页自定义引脚值" },
-                    { step: "6", title: "查看结果", desc: "在Pin States标签页查看引脚状态，BSR Register标签页查看原始数据" },
+                    { step: "1", title: "设置DLL路径", desc: "Adapter选J-Link → DLL栏点击📁浏览选择JLink_x64.dll → 或点击🔍自动检测" },
+                    { step: "2", title: "连接适配器", desc: "URL/Serial留空(自动检测)或填J-Link序列号 → 点击🔗Connect" },
+                    { step: "3", title: "加载BSDL", desc: "点击Load BSDL，选择xc7z020_clg400.bsdl文件" },
+                    { step: "4", title: "读取IDCODE", desc: "点击Read IDCODE检测链上设备，或Dual-TAP IDCODE读取Zynq双TAP" },
+                    { step: "5", title: "SAMPLE", desc: "点击SAMPLE捕获当前引脚状态(非侵入式)" },
+                    { step: "6", title: "EXTEST", desc: "点击EXTEST(Safe)安全模式测试，或在EXTEST Control标签页自定义引脚值" },
                   ].map(s => (
                     <div key={s.step} className="flex items-start gap-3">
                       <div className="w-8 h-8 bg-emerald-600 text-white rounded-full flex items-center justify-center font-bold text-sm flex-shrink-0">
