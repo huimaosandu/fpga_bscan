@@ -45,3 +45,31 @@ Stage Summary:
 - Auto-sampling with configurable interval
 - Right-click pin tree for Add/Remove/Set0/Set1/SetHighZ
 - Frequency range: 1Hz to 15MHz
+
+---
+Task ID: 4
+Agent: Main Agent
+Task: Fix two critical bugs - SAMPLE mode corrupting FPGA IO state, and Start Auto not scrolling waveform
+
+Work Log:
+- Analyzed Bug 1: SAMPLE mode causing FPGA IO state changes (flashing LEDs become constant)
+- Root cause: JLINK_Reset() in jlink_adapter.py open() performs target system reset (asserts SRST), which resets FPGA logic
+- Fix: Removed JLINK_Reset() call, kept only JLINK_ResetTRST() for TAP state machine reset
+- Added manual TAP reset (5x TMS=1) as safety backup
+- Removed JLINK_Connect() fallback which could try to halt target CPU
+- Added JLINK_ExecCommand() calls to disable J-Link auto-detection windows
+- Added error handling with retry for _shift_bypass_all() after SAMPLE
+- Added IEEE 1149.1 compliance comments explaining why UPDATE_DR is safe in SAMPLE mode
+- Analyzed Bug 2: Start Auto not making waveform scroll
+- Fix: Clean up old worker signal connections before creating new workers
+- Added _auto_error_count tracking to stop auto-sampling after 5 consecutive errors
+- Improved _refresh_waveform() to always auto-scroll during auto-sampling
+- Added repaint() call to force immediate waveform update
+- Improved scroll_to_latest() to properly handle scrolling behavior
+- Added auto-disconnect detection in _on_auto_sample_tick()
+- Added sample logging (every 10th sample during auto-sampling to reduce spam)
+
+Stage Summary:
+- Bug 1 fixed: Removed JLINK_Reset() which was causing FPGA logic reset via SRST assertion
+- Bug 2 fixed: Improved worker signal management, auto-scroll, and error handling
+- Files modified: jlink_adapter.py, jtag.py, main_window.py

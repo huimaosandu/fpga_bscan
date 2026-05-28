@@ -382,6 +382,9 @@ class JTAGEngine:
 
         # Go through UPDATE_DR (latches safe values into BSR update cells)
         # then to RUN_TEST_IDLE
+        # NOTE: In SAMPLE mode, the BSR update cells do NOT drive device IOs.
+        # The instruction decoder's "Mode" signal keeps IOs in normal operation.
+        # We still shift in safe values as a precaution.
         self._tap.goto_state(TAPState.UPDATE_DR)
         self._tap.goto_state(TAPState.RUN_TEST_IDLE)
 
@@ -389,7 +392,17 @@ class JTAGEngine:
         # This disconnects the BSR from controlling device pins.
         # Without this, the BSR update cells may interfere with normal
         # device operation on some FPGA families (e.g., Xilinx 7-series).
-        self._shift_bypass_all()
+        try:
+            self._shift_bypass_all()
+        except Exception as e:
+            logger.error(f"Failed to load BYPASS after SAMPLE: {e}")
+            # Retry once - this is critical for non-intrusive operation
+            try:
+                self._tap.reset()
+                self._shift_bypass_all()
+                logger.info("BYPASS reload succeeded after retry.")
+            except Exception as e2:
+                logger.error(f"BYPASS reload also failed: {e2}")
 
         logger.info(f"  Captured {len(bsr_bits)} BSR bits.")
         return bsr_bits

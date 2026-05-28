@@ -183,8 +183,12 @@ class WaveformRenderer(QWidget):
     def scroll_to_latest(self, max_index: int):
         """Auto-scroll to show the latest data."""
         self.max_sample_index = max_index
-        # Keep the latest data point visible with some margin
-        self.scroll_offset = max(0, max_index - self.visible_samples + 5)
+        # Auto-scroll: keep the latest data point visible with some margin
+        # Show the last (visible_samples - 5) samples, scrolling as new data arrives
+        if max_index > self.visible_samples:
+            self.scroll_offset = max_index - self.visible_samples + 5
+        else:
+            self.scroll_offset = 0
         self.update()
 
     def paintEvent(self, event):
@@ -367,6 +371,7 @@ class MainWindow(QMainWindow):
         self._auto_sampling: bool = False
         self._auto_sample_timer = QTimer(self)
         self._auto_sample_timer.timeout.connect(self._on_auto_sample_tick)
+        self._auto_error_count: int = 0
         self._color_index: int = 0
 
         # Setup UI
@@ -865,6 +870,10 @@ class MainWindow(QMainWindow):
         """Timer tick: run one SAMPLE or EXTEST cycle."""
         if self._worker and self._worker.isRunning():
             return  # skip if previous operation still running
+        if not self._engine or not self._engine.is_connected:
+            self._stop_auto_sample()
+            self._log("Auto-sampling stopped: adapter disconnected.")
+            return
         instr = self._instruction_combo.currentText()
         if instr == "SAMPLE":
             self._run_sample()
@@ -874,6 +883,14 @@ class MainWindow(QMainWindow):
     def _run_sample(self):
         if self._worker and self._worker.isRunning():
             return
+        # Disconnect old worker signals to prevent duplicate callbacks
+        if self._worker is not None:
+            try:
+                self._worker.sample_finished.disconnect()
+                self._worker.extest_finished.disconnect()
+                self._worker.error_occurred.disconnect()
+            except (TypeError, RuntimeError):
+                pass  # No connections to disconnect
         self._worker = JTAGWorker(self._engine, "sample")
         self._worker.sample_finished.connect(self._on_sample_result)
         self._worker.error_occurred.connect(self._on_operation_error)
@@ -882,6 +899,14 @@ class MainWindow(QMainWindow):
     def _run_extest(self):
         if self._worker and self._worker.isRunning():
             return
+        # Disconnect old worker signals to prevent duplicate callbacks
+        if self._worker is not None:
+            try:
+                self._worker.sample_finished.disconnect()
+                self._worker.extest_finished.disconnect()
+                self._worker.error_occurred.disconnect()
+            except (TypeError, RuntimeError):
+                pass  # No connections to disconnect
         bsr_data = self._build_bsr_from_waveform()
         # Ensure BSDL loaded
         if self._engine.chain is None: self._engine.detect_chain()
@@ -1035,7 +1060,13 @@ class MainWindow(QMainWindow):
 
     def _refresh_waveform(self):
         self._waveform_renderer.set_signals(self._wave_signal_list)
-        self._waveform_renderer.scroll_to_latest(self._sample_counter)
+        if self._auto_sampling and self._sample_counter > 0:
+            # During auto-sampling, always auto-scroll to latest data
+            self._waveform_renderer.scroll_to_latest(self._sample_counter)
+        elif self._sample_counter > 0:
+            # For manual run, also auto-scroll
+            self._waveform_renderer.scroll_to_latest(self._sample_counter)
+        self._waveform_renderer.repaint()  # Force immediate repaint
 
     def _zoom_waveform(self, factor: float):
         new_vis = max(10, min(2000, int(self._waveform_renderer.visible_samples * factor)))
@@ -1081,6 +1112,8 @@ class MainWindow(QMainWindow):
 
     def _on_sample_result(self, result: SampleResult):
         self._sample_counter += 1
+        # Reset auto-sampling error count on success
+        self._auto_error_count = 0
         # Update waveform signals with captured values
         for ps in result.pin_states:
             pn = ps.get("port_name", "")
@@ -1100,6 +1133,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._status_label.setText(f"SAMPLE #{self._sample_counter}: {len(result.pin_states)} pins")
+        # Log only every 10th sample during auto-sampling to reduce log spam
+        if not self._auto_sampling or self._sample_counter % 10 == 0:
+            self._log(f"SAMPLE #{self._sample_counter}: {len(result.pin_states)} pins captured")
 
     def _on_extest_result(self, result: ExtestResult):
         self._sample_counter += 1
@@ -1124,7 +1160,17 @@ class MainWindow(QMainWindow):
 
     def _on_operation_error(self, msg: str):
         self._log(f"ERROR: {msg}")
-        if not self._auto_sampling:
+        if self._auto_sampling:
+            # Count consecutive errors during auto-sampling
+            if not hasattr(self, '_auto_error_count'):
+                self._auto_error_count = 0
+            self._auto_error_count += 1
+            if self._auto_error_count >= 5:
+                self._stop_auto_sample()
+                self._log("Auto-sampling stopped after 5 consecutive errors.")
+                QMessageBox.warning(self, "Auto-Sampling Stopped",
+                                    f"Auto-sampling was stopped after 5 consecutive errors.\n\nLast error: {msg}")
+        else:
             QMessageBox.critical(self, "Error", msg)
 
     # ═══════════════════════════════════════════════════════════════════════

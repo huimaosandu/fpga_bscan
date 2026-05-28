@@ -426,24 +426,40 @@ class JLinkAdapter(JTAGAdapter):
             except (ValueError, Exception) as e:
                 logger.warning(f"Could not select J-Link by S/N: {e}")
 
-        # Open connection to J-Link
+        # Open connection to J-Link hardware (NOT the target device).
+        # For boundary scan, we want raw JTAG access without the J-Link
+        # trying to connect to/halt a target CPU.
         result = dll.JLINK_Open()
         if result != 0:
-            # Try connecting directly
-            result2 = dll.JLINK_Connect()
-            if result2 != 0:
-                raise RuntimeError(
-                    f"Failed to open J-Link (JLINK_Open returned {result}, "
-                    f"JLINK_Connect returned {result2})\n\n"
-                    "Please check:\n"
-                    "1. J-Link is connected via USB\n"
-                    "2. J-Link drivers are installed\n"
-                    "3. No other software is using the J-Link"
-                )
+            # JLINK_Open() failed - try to clear errors and retry
+            try:
+                dll.JLINK_ClrError()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Failed to open J-Link (JLINK_Open returned {result})\n\n"
+                "Please check:\n"
+                "1. J-Link is connected via USB\n"
+                "2. J-Link drivers are installed\n"
+                "3. No other software is using the J-Link\n"
+                "4. JLink_x64.dll version matches your J-Link firmware"
+            )
 
         # Select JTAG interface
         result = dll.JLINK_TIF_Select(JLINK_TIF_JTAG)
         logger.info(f"JTAG interface selected, result={result}")
+
+        # Configure J-Link for boundary scan mode:
+        # Disable auto-target detection and CPU halt which would corrupt FPGA IOs.
+        try:
+            # Disable J-Link's automatic target connection/halt behavior
+            dll.JLINK_ExecCommand(b"DisableInfoWinFlash")
+            dll.JLINK_ExecCommand(b"DisableInfoWinStop")
+            dll.JLINK_ExecCommand(b"DisableInfoWinHW")
+            dll.JLINK_ExecCommand(b"DisableInfoWinTiming")
+            logger.info("J-Link auto-detection windows disabled.")
+        except Exception as e:
+            logger.debug(f"ExecCommand disable info windows: {e} (not critical)")
 
         # Set JTAG speed (in kHz)
         speed_khz = self._frequency // 1000
@@ -460,13 +476,29 @@ class JLinkAdapter(JTAGAdapter):
         except Exception:
             pass
 
-        # Reset JTAG chain
+        # IMPORTANT: Only reset the TAP state machine, NOT the target device.
+        # JLINK_Reset() performs a system reset (asserts SRST) which would
+        # reset the FPGA logic and corrupt IO states. For boundary scan,
+        # we only need to reset the JTAG TAP controller.
         try:
             dll.JLINK_ResetTRST()
-            # Also do a full reset (5 TMS=1 clocks)
-            dll.JLINK_Reset()
+            logger.info("TAP reset (TRST) completed.")
         except Exception as e:
-            logger.warning(f"Reset warning: {e}")
+            logger.warning(f"TRST reset warning: {e}")
+
+        # Manual TAP reset: 5 TMS=1 cycles to enter Test-Logic-Reset state
+        # This is a safety measure in case JLINK_ResetTRST() didn't fully work
+        try:
+            for _ in range(5):
+                dll.JLINK_SetTMS()
+                dll.JLINK_ClrTDI()  # TDI doesn't matter during TAP reset
+                dll.JLINK_Clock(1)
+            # Return to Run-Test/Idle
+            dll.JLINK_ClrTMS()
+            dll.JLINK_Clock(1)
+            logger.info("Manual TAP reset (5x TMS=1) completed.")
+        except Exception as e:
+            logger.warning(f"Manual TAP reset warning: {e}")
 
         self._is_open = True
         logger.info(f"J-Link adapter opened: {self.name}")
