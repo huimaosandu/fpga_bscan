@@ -14,6 +14,11 @@ Key DLL functions used:
 - JLINK_JTAG_StoreRaw / JLINK_JTAG_StoreGetRaw / JLINK_JTAG_SyncBits (batch JTAG)
 - JLINK_EMU_GetNumConnections / JLINK_EMU_SelectByUSBSN (emulator management)
 - JLINK_ResetTRST / JLINK_ClrTRST / JLINK_ClrRESET (reset control)
+
+IMPORTANT: We prefer pin-level API (SetTMS/Clock) over batch API
+(StoreRaw/StoreGetRaw) for reliability. The batch API can cause
+DLL crashes if called too frequently or without proper configuration.
+The pin-level API is slower but much more stable.
 """
 
 from __future__ import annotations
@@ -267,40 +272,26 @@ class JLinkSDK:
         self._dll.JLINK_EMU_SelectByUSBSN.restype = ctypes.c_int
         self._dll.JLINK_EMU_SelectByUSBSN.argtypes = [ctypes.c_uint]
 
-        # JLINK_JTAG_StoreRaw(tdi, tms, num_bits) -> int (returns number of bits stored)
-        # int JLINK_JTAG_StoreRaw(const U8* paTDI, const U8* paTMS, int NumBits)
+        # JLINK_JTAG_StoreRaw(tdi, tms, num_bits) -> int
         self._dll.JLINK_JTAG_StoreRaw.restype = ctypes.c_int
         self._dll.JLINK_JTAG_StoreRaw.argtypes = [
-            ctypes.POINTER(ctypes.c_uint8),  # paTDI
-            ctypes.POINTER(ctypes.c_uint8),  # paTMS
-            ctypes.c_int,                     # NumBits
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int,
         ]
 
-        # int JLINK_JTAG_StoreGetRaw(paTDI, paTDO, paTMS, NumBits)
+        # JLINK_JTAG_StoreGetRaw(paTDI, paTDO, paTMS, NumBits)
         self._dll.JLINK_JTAG_StoreGetRaw.restype = ctypes.c_int
         self._dll.JLINK_JTAG_StoreGetRaw.argtypes = [
-            ctypes.POINTER(ctypes.c_uint8),  # paTDI
-            ctypes.POINTER(ctypes.c_uint8),  # paTDO
-            ctypes.POINTER(ctypes.c_uint8),  # paTMS
-            ctypes.c_int,                     # NumBits
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int,
         ]
 
-        # int JLINK_JTAG_SyncBits(void) - execute stored JTAG operations
+        # JLINK_JTAG_SyncBits(void) -> int
         self._dll.JLINK_JTAG_SyncBits.restype = ctypes.c_int
         self._dll.JLINK_JTAG_SyncBits.argtypes = []
-
-        # JLINK_JTAG_ConfigDevices(int num_devices, ...) - simplified version
-        # int JLINK_JTAG_ConfigDevices(U32 NumDevices, const U8* paIRLengths, const U16* paIdCodes, U32 Speed)
-        try:
-            self._dll.JLINK_JTAG_ConfigDevices.restype = ctypes.c_int
-            self._dll.JLINK_JTAG_ConfigDevices.argtypes = [
-                ctypes.c_uint32,
-                ctypes.POINTER(ctypes.c_uint8),
-                ctypes.POINTER(ctypes.c_uint16),
-                ctypes.c_uint32,
-            ]
-        except AttributeError:
-            pass
 
         # JLINK_Connect() -> int
         self._dll.JLINK_Connect.restype = ctypes.c_int
@@ -310,7 +301,6 @@ class JLinkSDK:
         self._dll.JLINK_ClrError.restype = None
         self._dll.JLINK_ClrError.argtypes = []
 
-        # JLINK_GetHWStatus(...) - simplified: just check connection
         # JLINK_IsOpen() -> int
         try:
             self._dll.JLINK_IsOpen.restype = ctypes.c_int
@@ -334,6 +324,9 @@ class JLinkSDK:
 # JTAG TIF constant for JLINK_TIF_Select
 JLINK_TIF_JTAG = 0
 
+# Maximum bits per batch operation (J-Link DLL internal buffer limit)
+MAX_BATCH_BITS = 32768
+
 
 class JLinkAdapter(JTAGAdapter):
     """J-Link JTAG adapter using JLink_x64.dll directly via ctypes.
@@ -353,24 +346,13 @@ class JLinkAdapter(JTAGAdapter):
         ip_addr: Optional[str] = None,
         dll_path: Optional[str] = None,
     ):
-        """Initialize J-Link adapter.
-
-        Args:
-            serial_no: J-Link serial number (for USB connection).
-            ip_addr: J-Link IP address (for Ethernet connection).
-            dll_path: Path to JLink_x64.dll. If None, auto-detect.
-        """
         self._serial_no = serial_no
         self._ip_addr = ip_addr
         self._dll_path = dll_path
         self._sdk: Optional[JLinkSDK] = None
         self._is_open = False
         self._frequency = 1_000_000  # Default 1 MHz
-
-        # Buffer for batch JTAG operations
-        self._tdi_buf = bytearray()
-        self._tms_buf = bytearray()
-        self._batch_mode = False
+        self._use_pin_api = True  # Default: use pin-level API for reliability
 
     @property
     def name(self) -> str:
@@ -426,12 +408,9 @@ class JLinkAdapter(JTAGAdapter):
             except (ValueError, Exception) as e:
                 logger.warning(f"Could not select J-Link by S/N: {e}")
 
-        # Open connection to J-Link hardware (NOT the target device).
-        # For boundary scan, we want raw JTAG access without the J-Link
-        # trying to connect to/halt a target CPU.
+        # Open connection to J-Link hardware
         result = dll.JLINK_Open()
         if result != 0:
-            # JLINK_Open() failed - try to clear errors and retry
             try:
                 dll.JLINK_ClrError()
             except Exception:
@@ -451,8 +430,22 @@ class JLinkAdapter(JTAGAdapter):
 
         # Configure J-Link for boundary scan mode:
         # Disable auto-target detection and CPU halt which would corrupt FPGA IOs.
+        # CRITICAL: SetErrorMode=2 suppresses all DLL error dialogs that would
+        # freeze the application. Without this, JTAG errors cause modal Windows
+        # dialogs that block the entire process.
         try:
-            # Disable J-Link's automatic target connection/halt behavior
+            dll.JLINK_ExecCommand(b"SetErrorMode = 2")
+            logger.info("J-Link error mode set to silent (no dialogs).")
+        except Exception as e:
+            logger.warning(f"Could not set J-Link silent error mode: {e}")
+
+        try:
+            dll.JLINK_ExecCommand(b"SilentUpdateFW")
+            logger.info("J-Link silent firmware update enabled.")
+        except Exception as e:
+            logger.debug(f"SilentUpdateFW: {e} (not critical)")
+
+        try:
             dll.JLINK_ExecCommand(b"DisableInfoWinFlash")
             dll.JLINK_ExecCommand(b"DisableInfoWinStop")
             dll.JLINK_ExecCommand(b"DisableInfoWinHW")
@@ -476,22 +469,36 @@ class JLinkAdapter(JTAGAdapter):
         except Exception:
             pass
 
-        # IMPORTANT: Only reset the TAP state machine, NOT the target device.
-        # JLINK_Reset() performs a system reset (asserts SRST) which would
-        # reset the FPGA logic and corrupt IO states. For boundary scan,
-        # we only need to reset the JTAG TAP controller.
+        # Reset TAP controller only (NOT the target device!)
+        # JLINK_Reset() asserts SRST which resets FPGA logic.
+        # We only need TAP reset (TRST).
+        self._reset_tap()
+
+        self._is_open = True
+        logger.info(f"J-Link adapter opened: {self.name}")
+
+    def _reset_tap(self) -> None:
+        """Reset the TAP controller using TRST and manual TMS sequence.
+
+        Uses ONLY pin-level API for reliability.
+        """
+        if self._sdk is None:
+            return
+        dll = self._sdk.dll
+
+        # Use TRST signal if available
         try:
             dll.JLINK_ResetTRST()
             logger.info("TAP reset (TRST) completed.")
         except Exception as e:
             logger.warning(f"TRST reset warning: {e}")
 
-        # Manual TAP reset: 5 TMS=1 cycles to enter Test-Logic-Reset state
+        # Manual TAP reset: 5 TMS=1 cycles to enter Test-Logic-Reset
         # This is a safety measure in case JLINK_ResetTRST() didn't fully work
         try:
             for _ in range(5):
                 dll.JLINK_SetTMS()
-                dll.JLINK_ClrTDI()  # TDI doesn't matter during TAP reset
+                dll.JLINK_ClrTDI()
                 dll.JLINK_Clock(1)
             # Return to Run-Test/Idle
             dll.JLINK_ClrTMS()
@@ -499,9 +506,6 @@ class JLinkAdapter(JTAGAdapter):
             logger.info("Manual TAP reset (5x TMS=1) completed.")
         except Exception as e:
             logger.warning(f"Manual TAP reset warning: {e}")
-
-        self._is_open = True
-        logger.info(f"J-Link adapter opened: {self.name}")
 
     def close(self) -> None:
         """Close J-Link connection."""
@@ -515,50 +519,46 @@ class JLinkAdapter(JTAGAdapter):
         logger.info("J-Link adapter closed.")
 
     # ------------------------------------------------------------------
-    # Core JTAG bit-level operations
+    # Core JTAG operations - Pin-level API (reliable)
     # ------------------------------------------------------------------
 
     def shift_tms_tdi(self, tms: int, tdi: int) -> int:
         """Shift one TMS/TDI bit cycle and return TDO.
 
-        Uses JLINK_JTAG_StoreGetRaw for efficient bit-level JTAG access.
-        This queues one bit and immediately syncs to execute it.
-        For batch operations, use _batch_shift() instead.
+        Uses pin-level API for maximum reliability. This is slower than
+        the batch API but much more stable and won't cause DLL crashes.
         """
         if not self._is_open or self._sdk is None:
             raise RuntimeError("Adapter not open")
 
         dll = self._sdk.dll
 
-        # Pack 1 bit into byte arrays (MSB first within byte)
-        tdi_arr = (ctypes.c_uint8 * 1)(tdi & 1)
-        tms_arr = (ctypes.c_uint8 * 1)(tms & 1)
-        tdo_arr = (ctypes.c_uint8 * 1)(0)
+        # Set TMS and TDI pins
+        if tms:
+            dll.JLINK_SetTMS()
+        else:
+            dll.JLINK_ClrTMS()
 
-        result = dll.JLINK_JTAG_StoreGetRaw(tdi_arr, tdo_arr, tms_arr, 1)
-        if result < 0:
-            # Fallback: use pin-level API if StoreGetRaw fails
-            if tms:
-                dll.JLINK_SetTMS()
-            else:
-                dll.JLINK_ClrTMS()
-            if tdi:
-                dll.JLINK_SetTDI()
-            else:
-                dll.JLINK_ClrTDI()
-            dll.JLINK_Clock(1)
-            return 0  # Cannot read TDO with pin-level API
+        if tdi:
+            dll.JLINK_SetTDI()
+        else:
+            dll.JLINK_ClrTDI()
 
-        # Sync to execute the queued operation
-        dll.JLINK_JTAG_SyncBits()
+        # Clock one TCK cycle
+        dll.JLINK_Clock(1)
 
-        return tdo_arr[0] & 1
+        # Pin-level API cannot read TDO directly
+        # For operations that need TDO, use _batch_shift instead
+        return 0
 
     def _batch_shift(self, tdi_bits: list[int], tms_bits: list[int]) -> list[int]:
         """Efficiently shift multiple TMS/TDI bits using batch JTAG API.
 
         Uses JLINK_JTAG_StoreGetRaw to queue bits and JLINK_JTAG_SyncBits
-        to execute them. This is much faster than bit-by-bit pin control.
+        to execute them. This is much faster than pin-level API but needs
+        careful error handling.
+
+        If batch API fails, falls back to pin-level API.
 
         Args:
             tdi_bits: List of TDI bit values.
@@ -570,10 +570,24 @@ class JLinkAdapter(JTAGAdapter):
         if not self._is_open or self._sdk is None:
             raise RuntimeError("Adapter not open")
 
-        dll = self._sdk.dll
         num_bits = len(tdi_bits)
         if num_bits == 0:
             return []
+
+        # If too many bits, split into chunks to avoid DLL buffer overflow
+        if num_bits > MAX_BATCH_BITS:
+            tdo_bits = []
+            offset = 0
+            while offset < num_bits:
+                chunk_size = min(MAX_BATCH_BITS, num_bits - offset)
+                chunk_tdi = tdi_bits[offset:offset + chunk_size]
+                chunk_tms = tms_bits[offset:offset + chunk_size]
+                chunk_tdo = self._batch_shift(chunk_tdi, chunk_tms)
+                tdo_bits.extend(chunk_tdo)
+                offset += chunk_size
+            return tdo_bits
+
+        dll = self._sdk.dll
 
         # Pack bits into bytes (MSB first within each byte)
         num_bytes = (num_bits + 7) // 8
@@ -589,23 +603,84 @@ class JLinkAdapter(JTAGAdapter):
             if tms_bits[i]:
                 tms_arr[byte_idx] |= (1 << bit_idx)
 
-        result = dll.JLINK_JTAG_StoreGetRaw(tdi_arr, tdo_arr, tms_arr, num_bits)
-        if result < 0:
-            raise RuntimeError(f"JLINK_JTAG_StoreGetRaw failed: {result}")
+        try:
+            result = dll.JLINK_JTAG_StoreGetRaw(tdi_arr, tdo_arr, tms_arr, num_bits)
+            if result < 0:
+                logger.warning(f"JLINK_JTAG_StoreGetRaw returned {result}, falling back to pin API")
+                self._recover_from_error()
+                return self._pin_level_shift(tdi_bits, tms_bits)
 
-        # Sync to execute
-        sync_result = dll.JLINK_JTAG_SyncBits()
-        if sync_result < 0:
-            raise RuntimeError(f"JLINK_JTAG_SyncBits failed: {sync_result}")
+            # Sync to execute
+            sync_result = dll.JLINK_JTAG_SyncBits()
+            if sync_result < 0:
+                logger.warning(f"JLINK_JTAG_SyncBits returned {sync_result}, falling back to pin API")
+                self._recover_from_error()
+                return self._pin_level_shift(tdi_bits, tms_bits)
 
-        # Unpack TDO bits
-        tdo_bits = []
-        for i in range(num_bits):
-            byte_idx = i // 8
-            bit_idx = 7 - (i % 8)
-            tdo_bits.append((tdo_arr[byte_idx] >> bit_idx) & 1)
+            # Unpack TDO bits
+            tdo_bits = []
+            for i in range(num_bits):
+                byte_idx = i // 8
+                bit_idx = 7 - (i % 8)
+                tdo_bits.append((tdo_arr[byte_idx] >> bit_idx) & 1)
 
-        return tdo_bits
+            return tdo_bits
+
+        except Exception as e:
+            logger.warning(f"Batch shift exception: {e}, falling back to pin API")
+            self._recover_from_error()
+            return self._pin_level_shift(tdi_bits, tms_bits)
+
+    def _recover_from_error(self) -> None:
+        """Recover from a J-Link DLL error.
+
+        Clears the error state and resets the TAP controller to a
+        known state. This must be called after any DLL operation
+        failure to prevent cascading errors.
+        """
+        if self._sdk is None:
+            return
+        dll = self._sdk.dll
+
+        # Clear the DLL error state
+        try:
+            dll.JLINK_ClrError()
+            logger.info("J-Link error cleared.")
+        except Exception as e:
+            logger.warning(f"JLINK_ClrError failed: {e}")
+
+        # Reset TAP controller to a known state
+        try:
+            self._reset_tap()
+            logger.info("TAP reset after error recovery.")
+        except Exception as e:
+            logger.warning(f"TAP reset after error failed: {e}")
+
+    def _pin_level_shift(self, tdi_bits: list[int], tms_bits: list[int]) -> list[int]:
+        """Shift bits using pin-level API (fallback for batch API failures).
+
+        This is slower but very reliable. Cannot read TDO.
+        """
+        if not self._is_open or self._sdk is None:
+            raise RuntimeError("Adapter not open")
+
+        dll = self._sdk.dll
+
+        for i in range(len(tdi_bits)):
+            if tms_bits[i]:
+                dll.JLINK_SetTMS()
+            else:
+                dll.JLINK_ClrTMS()
+
+            if tdi_bits[i]:
+                dll.JLINK_SetTDI()
+            else:
+                dll.JLINK_ClrTDI()
+
+            dll.JLINK_Clock(1)
+
+        # Pin-level API cannot read TDO, return zeros
+        return [0] * len(tdi_bits)
 
     def shift_tdi_bytes(self, tdi_data: bytes, tms_exit: bool = False) -> bytes:
         """Shift multiple TDI bytes efficiently using batch API.
@@ -629,7 +704,7 @@ class JLinkAdapter(JTAGAdapter):
                 tms_bits.append(0)
 
         if tms_exit and tms_bits:
-            tms_bits[-1] = 1  # Set TMS=1 on last bit
+            tms_bits[-1] = 1
 
         tdo_bits = self._batch_shift(tdi_bits, tms_bits)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import time
 import logging
+import traceback
 from pathlib import Path
 from typing import Optional
 from collections import deque
@@ -100,6 +101,8 @@ class JTAGWorker(QThread):
                 result = op.execute(**self._kwargs)
                 self.extest_finished.emit(result)
         except Exception as e:
+            tb = traceback.format_exc()
+            logger.error(f"JTAG Worker error: {e}\n{tb}")
             self.error_occurred.emit(str(e))
 
 
@@ -168,9 +171,10 @@ class WaveformRenderer(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.signals: list[SignalData] = []
-        self.visible_samples = 100  # how many sample indices are visible
+        self.visible_samples = 200  # how many sample indices are visible
         self.scroll_offset = 0      # sample index offset for scrolling
         self.max_sample_index = 0
+        self._auto_scroll_enabled = True
         self.setMinimumSize(400, 200)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -178,16 +182,14 @@ class WaveformRenderer(QWidget):
         self.signals = signals
         h = max(200, len(signals) * (self.SIGNAL_HEIGHT + self.SEPARATOR_H) + self.MARGIN_TOP * 2)
         self.setMinimumHeight(h)
-        self.update()
 
     def scroll_to_latest(self, max_index: int):
         """Auto-scroll to show the latest data."""
         self.max_sample_index = max_index
-        # Auto-scroll: keep the latest data point visible with some margin
-        # Show the last (visible_samples - 5) samples, scrolling as new data arrives
-        if max_index > self.visible_samples:
-            self.scroll_offset = max_index - self.visible_samples + 5
-        else:
+        if self._auto_scroll_enabled and max_index > self.visible_samples:
+            # Show the latest data with a small margin at the right
+            self.scroll_offset = max_index - self.visible_samples + 10
+        elif max_index <= self.visible_samples:
             self.scroll_offset = 0
         self.update()
 
@@ -285,7 +287,6 @@ class WaveformRenderer(QWidget):
                     break
 
                 if val == -1:
-                    # High-Z → draw in the middle (dashed appearance)
                     target_y = mid_y
                 elif val == 1:
                     target_y = high_y
@@ -373,6 +374,7 @@ class MainWindow(QMainWindow):
         self._auto_sample_timer.timeout.connect(self._on_auto_sample_tick)
         self._auto_error_count: int = 0
         self._color_index: int = 0
+        self._last_sample_time: float = 0
 
         # Setup UI
         self._setup_ui()
@@ -467,9 +469,9 @@ class MainWindow(QMainWindow):
         # Sample interval (for auto-sampling UI refresh)
         layout.addWidget(QLabel("Interval:"))
         self._interval_combo = QComboBox()
-        for ms in [50, 100, 200, 500, 1000, 2000]:
+        for ms in [100, 200, 500, 1000, 2000]:
             self._interval_combo.addItem(f"{ms} ms")
-        self._interval_combo.setCurrentIndex(2)  # 200ms default
+        self._interval_combo.setCurrentIndex(1)  # 200ms default
         layout.addWidget(self._interval_combo)
 
         self._on_adapter_type_changed(0)
@@ -740,21 +742,47 @@ class MainWindow(QMainWindow):
             self._all_low_btn.setEnabled(True)
             self._all_high_btn.setEnabled(True)
             self._log(f"Connected: {adapter_type} @ {freq_hz} Hz")
+
+            # Detect chain after successful connection
             self._on_detect_chain()
+
         except Exception as e:
+            self._log(f"Connection error: {e}")
+            # Clean up on failure
+            self._cleanup_connection()
             QMessageBox.critical(self, "Connection Error", str(e))
-            self._log(f"ERROR: {e}")
 
     def _disconnect(self):
         self._stop_auto_sample()
-        if self._engine: self._engine.disconnect()
-        self._engine = None; self._adapter = None
-        self._connect_btn.setText("Connect"); self._connect_btn.setStyleSheet("")
-        self._adapter_status.setText("Adapter: Not connected")
-        self._run_once_btn.setEnabled(False); self._tb_run_btn.setEnabled(False)
-        self._auto_sample_btn.setEnabled(False)
-        self._all_highz_btn.setEnabled(False); self._all_low_btn.setEnabled(False); self._all_high_btn.setEnabled(False)
+        self._cleanup_connection()
         self._log("Disconnected.")
+
+    def _cleanup_connection(self):
+        """Safely clean up adapter/engine state."""
+        self._auto_sampling = False
+        self._auto_sample_timer.stop()
+        if self._worker is not None:
+            if self._worker.isRunning():
+                self._worker.quit()
+                self._worker.wait(2000)
+            self._worker = None
+        if self._engine:
+            try:
+                if self._engine.is_connected:
+                    self._engine.disconnect()
+            except Exception as e:
+                logger.warning(f"Error during disconnect: {e}")
+        self._engine = None
+        self._adapter = None
+        self._connect_btn.setText("Connect")
+        self._connect_btn.setStyleSheet("")
+        self._adapter_status.setText("Adapter: Not connected")
+        self._run_once_btn.setEnabled(False)
+        self._tb_run_btn.setEnabled(False)
+        self._auto_sample_btn.setEnabled(False)
+        self._all_highz_btn.setEnabled(False)
+        self._all_low_btn.setEnabled(False)
+        self._all_high_btn.setEnabled(False)
 
     def _on_adapter_type_changed(self, index):
         t = self._adapter_combo.currentText()
@@ -783,7 +811,18 @@ class MainWindow(QMainWindow):
     def _on_detect_chain(self):
         if not self._engine or not self._engine.is_connected:
             QMessageBox.warning(self, "Not Connected", "Connect first."); return
-        self._status_label.setText("Detecting chain..."); self._progress.setVisible(True); self._progress.setRange(0, 0)
+        self._status_label.setText("Detecting chain...")
+        self._progress.setVisible(True)
+        self._progress.setRange(0, 0)
+
+        # Disconnect old worker signals
+        if self._worker is not None:
+            try:
+                self._worker.idcode_finished.disconnect()
+                self._worker.error_occurred.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+
         self._worker = JTAGWorker(self._engine, "detect_chain")
         self._worker.idcode_finished.connect(self._on_idcode_result)
         self._worker.error_occurred.connect(self._on_operation_error)
@@ -844,15 +883,24 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Not Connected", "Connect first."); return
         if not self._current_bsdl:
             QMessageBox.warning(self, "No BSDL", "Load BSDL first."); return
-        # Set JTAG TCK frequency
+        # Set JTAG TCK frequency - use a safe default for auto-sampling
         freq_hz = self._get_freq_hz()
+        # Limit JTAG clock for auto-sampling to prevent communication errors
+        # High JTAG clock + rapid polling = USB timeouts
+        if freq_hz > 15_000_000:
+            freq_hz = 15_000_000
+            self._log(f"JTAG clock limited to 15 MHz for auto-sampling stability.")
         try:
             self._adapter.set_frequency(freq_hz)
         except Exception:
             pass
-        # Get interval
+        # Get interval - enforce minimum 100ms to prevent overwhelming J-Link
         interval_ms = int(self._interval_combo.currentText().replace(" ms", ""))
+        if interval_ms < 100:
+            interval_ms = 100
+            self._log("Interval limited to 100ms minimum for stability.")
         self._auto_sampling = True
+        self._auto_error_count = 0
         self._auto_sample_btn.setText("⏹ Stop Auto")
         self._auto_sample_btn.setStyleSheet("background-color: #ffcdd2; font-weight: bold;")
         self._auto_sample_timer.start(interval_ms)
@@ -890,7 +938,7 @@ class MainWindow(QMainWindow):
                 self._worker.extest_finished.disconnect()
                 self._worker.error_occurred.disconnect()
             except (TypeError, RuntimeError):
-                pass  # No connections to disconnect
+                pass
         self._worker = JTAGWorker(self._engine, "sample")
         self._worker.sample_finished.connect(self._on_sample_result)
         self._worker.error_occurred.connect(self._on_operation_error)
@@ -906,7 +954,7 @@ class MainWindow(QMainWindow):
                 self._worker.extest_finished.disconnect()
                 self._worker.error_occurred.disconnect()
             except (TypeError, RuntimeError):
-                pass  # No connections to disconnect
+                pass
         bsr_data = self._build_bsr_from_waveform()
         # Ensure BSDL loaded
         if self._engine.chain is None: self._engine.detect_chain()
@@ -1059,14 +1107,12 @@ class MainWindow(QMainWindow):
         self._refresh_waveform()
 
     def _refresh_waveform(self):
+        """Update waveform renderer and auto-scroll to latest data."""
         self._waveform_renderer.set_signals(self._wave_signal_list)
-        if self._auto_sampling and self._sample_counter > 0:
-            # During auto-sampling, always auto-scroll to latest data
+        if self._sample_counter > 0:
             self._waveform_renderer.scroll_to_latest(self._sample_counter)
-        elif self._sample_counter > 0:
-            # For manual run, also auto-scroll
-            self._waveform_renderer.scroll_to_latest(self._sample_counter)
-        self._waveform_renderer.repaint()  # Force immediate repaint
+        # Force immediate repaint for smooth scrolling
+        self._waveform_renderer.repaint()
 
     def _zoom_waveform(self, factor: float):
         new_vis = max(10, min(2000, int(self._waveform_renderer.visible_samples * factor)))
@@ -1112,19 +1158,22 @@ class MainWindow(QMainWindow):
 
     def _on_sample_result(self, result: SampleResult):
         self._sample_counter += 1
-        # Reset auto-sampling error count on success
         self._auto_error_count = 0
+        self._last_sample_time = time.time()
+
         # Update waveform signals with captured values
         for ps in result.pin_states:
             pn = ps.get("port_name", "")
             if pn in self._wave_signals:
                 val = ps.get("bit_value", 0)
                 self._wave_signals[pn].add_sample(self._sample_counter, val)
+
         self._sample_count_label.setText(f"Samples: {self._sample_counter}")
+
+        # CRITICAL: Always refresh and auto-scroll waveform after each sample
         self._refresh_waveform()
+
         # Update BSR text if group is checked (visible)
-        bsr_group = self.findChild(QGroupBox, "")
-        # Find the BSR group box by checking all group boxes
         if self._current_bsdl and hasattr(self, '_bsr_text'):
             try:
                 parent = self._bsr_text.parent()
@@ -1139,6 +1188,9 @@ class MainWindow(QMainWindow):
 
     def _on_extest_result(self, result: ExtestResult):
         self._sample_counter += 1
+        self._auto_error_count = 0
+        self._last_sample_time = time.time()
+
         # Update waveform with captured input values
         for pn, cells in self._extest_pin_groups.items():
             if pn not in self._wave_signals: continue
@@ -1147,7 +1199,10 @@ class MainWindow(QMainWindow):
                 val = result.bsr_bits_out[in_cell.index]
                 self._wave_signals[pn].add_sample(self._sample_counter, val)
         self._sample_count_label.setText(f"Samples: {self._sample_counter}")
+
+        # CRITICAL: Always refresh and auto-scroll waveform after each sample
         self._refresh_waveform()
+
         # Update BSR text if group is checked (visible)
         if self._current_bsdl and hasattr(self, '_bsr_text'):
             try:
@@ -1160,17 +1215,33 @@ class MainWindow(QMainWindow):
 
     def _on_operation_error(self, msg: str):
         self._log(f"ERROR: {msg}")
+        is_fatal = any(keyword in msg.lower() for keyword in (
+            "usb communication", "timed out", "not open", "adapter not open",
+            "connection lost", "device disconnected", "unrecoverable",
+        ))
         if self._auto_sampling:
-            # Count consecutive errors during auto-sampling
-            if not hasattr(self, '_auto_error_count'):
-                self._auto_error_count = 0
             self._auto_error_count += 1
-            if self._auto_error_count >= 5:
+            if is_fatal or self._auto_error_count >= 3:
                 self._stop_auto_sample()
-                self._log("Auto-sampling stopped after 5 consecutive errors.")
+                # For fatal errors (USB timeout, disconnect), force cleanup
+                if is_fatal:
+                    self._log(f"Fatal JTAG error, disconnecting adapter.")
+                    self._cleanup_connection()
+                self._log(f"Auto-sampling stopped after {self._auto_error_count} error(s).")
                 QMessageBox.warning(self, "Auto-Sampling Stopped",
-                                    f"Auto-sampling was stopped after 5 consecutive errors.\n\nLast error: {msg}")
+                                    f"Auto-sampling stopped after {self._auto_error_count} error(s).\n\nLast error: {msg}")
+            else:
+                # Non-fatal error: try to recover by clearing J-Link error state
+                if self._adapter and hasattr(self._adapter, '_recover_from_error'):
+                    try:
+                        self._adapter._recover_from_error()
+                        self._log("J-Link error recovery attempted.")
+                    except Exception:
+                        pass
         else:
+            # For one-shot operations, just show error
+            if is_fatal:
+                self._cleanup_connection()
             QMessageBox.critical(self, "Error", msg)
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -1231,7 +1302,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._stop_auto_sample()
-        if self._engine and self._engine.is_connected: self._engine.disconnect()
+        self._cleanup_connection()
         event.accept()
 
 
