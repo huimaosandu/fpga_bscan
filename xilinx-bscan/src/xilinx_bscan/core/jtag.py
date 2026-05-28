@@ -128,6 +128,7 @@ class JTAGEngine:
                 if is_last_bit:
                     # Exit1-DR: shift out last bit and exit
                     tdo = self._adapter.shift_tms_tdi(1, tdi)
+                    self._tap._state = TAPState.EXIT1_DR
                 else:
                     tdo = self._adapter.shift_tms_tdi(0, tdi)
                 idcode_bits.append(tdo)
@@ -201,10 +202,12 @@ class JTAGEngine:
             tdi = (ps_idcode_ir >> i) & 1
             if is_last:
                 tdo = self._adapter.shift_tms_tdi(1, tdi)  # Exit1-IR
+                self._tap._state = TAPState.EXIT1_IR
             else:
                 tdo = self._adapter.shift_tms_tdi(0, tdi)
 
         # Go to Shift-DR to read IDCODEs
+        self._tap.goto_state(TAPState.UPDATE_IR)
         self._tap.goto_state(TAPState.SHIFT_DR)
 
         # Read PL TAP IDCODE (32 bits) - closer to TDO, comes out first
@@ -213,6 +216,7 @@ class JTAGEngine:
             is_last = (i == 31)
             if is_last:
                 tdo = self._adapter.shift_tms_tdi(1, 0)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
             else:
                 tdo = self._adapter.shift_tms_tdi(0, 0)
             pl_idcode_bits.append(tdo)
@@ -254,6 +258,7 @@ class JTAGEngine:
             tdi = (ps_idcode_ir >> i) & 1
             if is_last:
                 self._adapter.shift_tms_tdi(1, tdi)  # Exit1-IR
+                self._tap._state = TAPState.EXIT1_IR
             else:
                 self._adapter.shift_tms_tdi(0, tdi)
 
@@ -267,6 +272,7 @@ class JTAGEngine:
             is_last = (i == 63)
             if is_last:
                 tdo = self._adapter.shift_tms_tdi(1, 0)
+                self._tap._state = TAPState.EXIT1_DR
             else:
                 tdo = self._adapter.shift_tms_tdi(0, 0)
             all_bits.append(tdo)
@@ -297,6 +303,10 @@ class JTAGEngine:
         Captures the current state of all pins into the boundary scan register
         without affecting device operation.
 
+        This is a non-intrusive read: we shift in SAFE BSR values (from BSDL)
+        so that even if UPDATE_DR latches them, outputs remain High-Z.
+        After the SAMPLE, we load BYPASS to disconnect BSR from pins.
+
         Args:
             device_index: Index of device in chain (0-based).
 
@@ -314,6 +324,10 @@ class JTAGEngine:
 
         logger.info(f"Performing SAMPLE on device {device_index} ({bsdl.entity_name})...")
 
+        # Build safe BSR data to shift in (PRELOAD phase of SAMPLE/PRELOAD).
+        # Using safe values ensures that UPDATE_DR won't accidentally enable outputs.
+        safe_bsr = self._build_safe_bsr(bsdl)
+
         # Build instruction chain: shift SAMPLE instruction to target device,
         # BYPASS to all others
         self._shift_ir_chain(device_index, bsdl.sample_opcode, bsdl.instruction_length)
@@ -321,11 +335,10 @@ class JTAGEngine:
         # Shift DR: target device BSR + BYPASS bits for other devices
         # BYPASS is 1 bit per device
         bypass_count = len(self._chain.devices) - 1
-        total_dr_bits = bsdl.boundary_length + bypass_count
 
         self._tap.goto_state(TAPState.SHIFT_DR)
 
-        # Shift in zeros and read out BSR data
+        # Shift in safe BSR values and read out captured BSR data
         # The target device's BSR is shifted out, interleaved with
         # bypass bits from other devices depending on chain order
         bsr_bits = []
@@ -340,15 +353,22 @@ class JTAGEngine:
 
         # Shift through bypass devices before target
         for i in range(bits_before):
-            self._adapter.shift_tms_tdi(0, 0)
+            is_last_overall = (i == bits_before - 1) and (bsdl.boundary_length == 0) and (bits_after == 0)
+            if is_last_overall:
+                self._adapter.shift_tms_tdi(1, 0)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
+            else:
+                self._adapter.shift_tms_tdi(0, 0)
 
-        # Shift through target BSR
+        # Shift through target BSR - shift in SAFE values as TDI
         for i in range(bsdl.boundary_length):
+            tdi = safe_bsr[i] if i < len(safe_bsr) else 0  # Safe value from BSDL
             is_last_bsr = (i == bsdl.boundary_length - 1) and (bits_after == 0)
             if is_last_bsr:
-                tdo = self._adapter.shift_tms_tdi(1, 0)  # Exit1-DR
+                tdo = self._adapter.shift_tms_tdi(1, tdi)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
             else:
-                tdo = self._adapter.shift_tms_tdi(0, 0)
+                tdo = self._adapter.shift_tms_tdi(0, tdi)
             bsr_bits.append(tdo)
 
         # Shift through bypass devices after target
@@ -356,11 +376,20 @@ class JTAGEngine:
             is_last = (i == bits_after - 1)
             if is_last:
                 self._adapter.shift_tms_tdi(1, 0)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
             else:
                 self._adapter.shift_tms_tdi(0, 0)
 
+        # Go through UPDATE_DR (latches safe values into BSR update cells)
+        # then to RUN_TEST_IDLE
         self._tap.goto_state(TAPState.UPDATE_DR)
         self._tap.goto_state(TAPState.RUN_TEST_IDLE)
+
+        # CRITICAL: After SAMPLE, load BYPASS instruction to all devices.
+        # This disconnects the BSR from controlling device pins.
+        # Without this, the BSR update cells may interfere with normal
+        # device operation on some FPGA families (e.g., Xilinx 7-series).
+        self._shift_bypass_all()
 
         logger.info(f"  Captured {len(bsr_bits)} BSR bits.")
         return bsr_bits
@@ -416,6 +445,7 @@ class JTAGEngine:
             is_last_bsr = (i == bsdl.boundary_length - 1) and (bits_after == 0)
             if is_last_bsr:
                 tdo = self._adapter.shift_tms_tdi(1, tdi)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
             else:
                 tdo = self._adapter.shift_tms_tdi(0, tdi)
             captured_bits.append(tdo)
@@ -425,6 +455,7 @@ class JTAGEngine:
             is_last = (i == bits_after - 1)
             if is_last:
                 self._adapter.shift_tms_tdi(1, 0)  # Exit1-DR
+                self._tap._state = TAPState.EXIT1_DR
             else:
                 self._adapter.shift_tms_tdi(0, 0)
 
@@ -463,10 +494,46 @@ class JTAGEngine:
                 )
                 if is_last_bit:
                     self._adapter.shift_tms_tdi(1, tdi)  # Exit1-IR
+                    # Update TAP state tracking
+                    self._tap._state = TAPState.EXIT1_IR
                 else:
                     self._adapter.shift_tms_tdi(0, tdi)
 
         self._tap.goto_state(TAPState.UPDATE_IR)
+
+    def _shift_bypass_all(self) -> None:
+        """Shift BYPASS instruction to all devices in the chain.
+
+        This is used after SAMPLE to disconnect the BSR from device pins,
+        ensuring normal device operation is not affected by BSR update cell values.
+        """
+        if self._chain is None:
+            return
+
+        self._tap.goto_state(TAPState.SHIFT_IR)
+
+        for dev_idx, device in enumerate(self._chain.devices):
+            if device.bsdl_model is not None:
+                ir_value = device.bsdl_model.bypass_opcode
+                length = device.bsdl_model.instruction_length
+            else:
+                ir_value = (1 << device.ir_length) - 1  # All 1s for BYPASS
+                length = device.ir_length
+
+            for i in range(length):
+                tdi = (ir_value >> i) & 1
+                is_last_bit = (
+                    dev_idx == len(self._chain.devices) - 1
+                    and i == length - 1
+                )
+                if is_last_bit:
+                    self._adapter.shift_tms_tdi(1, tdi)  # Exit1-IR
+                    self._tap._state = TAPState.EXIT1_IR
+                else:
+                    self._adapter.shift_tms_tdi(0, tdi)
+
+        self._tap.goto_state(TAPState.UPDATE_IR)
+        self._tap.goto_state(TAPState.RUN_TEST_IDLE)
 
     @staticmethod
     def _build_safe_bsr(bsdl) -> list[int]:

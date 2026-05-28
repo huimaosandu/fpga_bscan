@@ -129,9 +129,10 @@ class SignalData:
         if value != self.current_value:
             self.transitions.append((sample_index, value))
             self.current_value = value
-        # Trim old data
+        # Trim old data - keep transitions list manageable
         if len(self.transitions) > MAX_WAVEFORM_SAMPLES:
-            self.transitions = self.transitions[-(MAX_WAVEFORM_SAMPLES // 2):]
+            # Keep at least the initial point and recent transitions
+            self.transitions = [self.transitions[0]] + self.transitions[-(MAX_WAVEFORM_SAMPLES // 2):]
 
     def add_drive_event(self, sample_index: int, value: int, enabled: bool):
         """Record a drive state change (EXTEST) as a waveform transition."""
@@ -182,7 +183,8 @@ class WaveformRenderer(QWidget):
     def scroll_to_latest(self, max_index: int):
         """Auto-scroll to show the latest data."""
         self.max_sample_index = max_index
-        self.scroll_offset = max(0, max_index - self.visible_samples)
+        # Keep the latest data point visible with some margin
+        self.scroll_offset = max(0, max_index - self.visible_samples + 5)
         self.update()
 
     def paintEvent(self, event):
@@ -319,6 +321,23 @@ class WaveformRenderer(QWidget):
             if wave_x0 <= gx <= wave_x0 + wave_width:
                 p.drawLine(int(gx), y, int(gx), y + 5)
                 p.drawText(int(gx) - 15, y + 15, str(si))
+
+        # Current time cursor - bright vertical line showing latest sample
+        if self.max_sample_index > 0:
+            cursor_x = wave_x0 + (self.max_sample_index - self.scroll_offset) * px_per_sample
+            if wave_x0 <= cursor_x <= wave_x0 + wave_width:
+                p.setPen(QPen(QColor(255, 80, 80, 180), 2, Qt.PenStyle.DashLine))
+                p.drawLine(int(cursor_x), self.MARGIN_TOP, int(cursor_x), y)
+                # Small triangle marker at top
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(255, 80, 80))
+                p.drawPolygon(QPointF(cursor_x - 5, self.MARGIN_TOP),
+                              QPointF(cursor_x + 5, self.MARGIN_TOP),
+                              QPointF(cursor_x, self.MARGIN_TOP + 8))
+                # Sample number label
+                p.setPen(QColor(255, 80, 80))
+                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                p.drawText(int(cursor_x) + 5, self.MARGIN_TOP + 16, f"#{self.max_sample_index}")
 
         p.end()
 
@@ -1070,6 +1089,16 @@ class MainWindow(QMainWindow):
                 self._wave_signals[pn].add_sample(self._sample_counter, val)
         self._sample_count_label.setText(f"Samples: {self._sample_counter}")
         self._refresh_waveform()
+        # Update BSR text if group is checked (visible)
+        bsr_group = self.findChild(QGroupBox, "")
+        # Find the BSR group box by checking all group boxes
+        if self._current_bsdl and hasattr(self, '_bsr_text'):
+            try:
+                parent = self._bsr_text.parent()
+                if isinstance(parent, QGroupBox) and parent.isChecked():
+                    self._update_bsr_display(result.bsr_bits)
+            except Exception:
+                pass
         self._status_label.setText(f"SAMPLE #{self._sample_counter}: {len(result.pin_states)} pins")
 
     def _on_extest_result(self, result: ExtestResult):
@@ -1083,6 +1112,14 @@ class MainWindow(QMainWindow):
                 self._wave_signals[pn].add_sample(self._sample_counter, val)
         self._sample_count_label.setText(f"Samples: {self._sample_counter}")
         self._refresh_waveform()
+        # Update BSR text if group is checked (visible)
+        if self._current_bsdl and hasattr(self, '_bsr_text'):
+            try:
+                parent = self._bsr_text.parent()
+                if isinstance(parent, QGroupBox) and parent.isChecked():
+                    self._update_bsr_display(result.bsr_bits_out)
+            except Exception:
+                pass
         self._status_label.setText(f"EXTEST #{self._sample_counter}: {len(result.pin_states)} pins")
 
     def _on_operation_error(self, msg: str):
@@ -1096,6 +1133,31 @@ class MainWindow(QMainWindow):
 
     def _on_bsr_range_apply(self):
         pass  # TODO: implement if needed
+
+    def _update_bsr_display(self, bsr_bits: list[int]):
+        """Update the BSR register text display."""
+        if not bsr_bits:
+            return
+        start = self._bsr_start.value()
+        end = min(self._bsr_end.value(), len(bsr_bits))
+        if start >= end:
+            return
+        if self._bsr_display_combo.currentText() == "Hex Dump":
+            lines = []
+            for i in range(start, end, 8):
+                chunk = bsr_bits[i:min(i + 8, end)]
+                byte_val = 0
+                for j, b in enumerate(chunk):
+                    byte_val |= (b << (7 - j))
+                lines.append(f"  [{i:4d}-{min(i+7,end-1):4d}] 0x{byte_val:02X}")
+            self._bsr_text.setText("\n".join(lines))
+        else:
+            bits_str = "".join(str(b) for b in bsr_bits[start:end])
+            lines = []
+            for i in range(0, len(bits_str), 64):
+                idx = start + i
+                lines.append(f"  [{idx:4d}] {bits_str[i:i+64]}")
+            self._bsr_text.setText("\n".join(lines))
 
     def _on_export(self):
         fp, _ = QFileDialog.getSaveFileName(self, "Export", "bscan_results.txt", "Text (*.txt);;All (*)")

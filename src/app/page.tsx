@@ -199,17 +199,20 @@ class JTAGChain:
   },
   'operation/sample.py': {
     lang: 'python',
-    desc: 'SAMPLE操作 - 非侵入式捕获引脚状态',
+    desc: 'SAMPLE操作 - 非侵入式捕获引脚状态(安全PRELOAD)',
     content: `class SampleOperation:
     """SAMPLE - 捕获引脚状态，不影响器件工作"""
     def execute(self, device_index=0) -> SampleResult: ...
     def execute_and_print(self, device_index=0) -> SampleResult: ...
 
-# SAMPLE流程:
-# 1. Shift IR: SAMPLE指令 (000001)
-# 2. Shift DR: 读取1077位BSR
-# 3. 解码BSR: 使用BSDL模型映射引脚状态
-# 4. 返回每个引脚的值和使能状态`
+# SAMPLE流程(修复:安全值预加载+BYPASS恢复):
+# 1. 构建安全BSR数据(控制cell=1=高阻,数据cell=safe值)
+# 2. Shift IR: SAMPLE指令 (000001)
+# 3. Shift DR: 移入安全BSR值 + 读出捕获的BSR数据
+# 4. Update-DR: 安全值写入BSR更新锁存器(输出保持高阻)
+# 5. Shift IR: BYPASS指令 → 断开BSR,恢复正常工作
+# ⚠️ 修复: 原先移入全0导致控制cell=0(使能输出),影响FPGA!
+# ⚠️ 修复: 原先未加载BYPASS,BSR保持连接可能干扰引脚!`
   },
   'operation/extest.py': {
     lang: 'python',
@@ -229,21 +232,20 @@ class JTAGChain:
   },
   'ui/main_window.py': {
     lang: 'python',
-    desc: 'PyQt6主窗口 - 仿TopJTAG UI',
+    desc: 'PyQt6主窗口 - 仿TopJTAG UI + 实时波形',
     content: `class MainWindow(QMainWindow):
-    """TopJTAG风格边界扫描UI"""
+    """TopJTAG风格边界扫描UI + 实时波形"""
     # 布局:
-    # 顶部: 适配器选择栏 (类型/URL/频率/连接)
-    # 左侧: 设备链树 + BSDL文件面板
-    # 中部: 标签页 (IDCODE/Pin States/BSR/EXTEST控制)
+    # 顶部: 适配器栏 (类型/DLL/频率/连接/指令/自动采样间隔)
+    # 左侧: 设备链树 + BSDL面板 + 引脚定义(右键添加波形)
+    # 右侧: 动态波形(逻辑分析仪,红色时间游标,自动滚动)
     # 底部: 日志控制台
 
-    # 操作按钮:
-    # 📋 Read IDCODE - 读取链上所有设备ID
-    # 🔧 Dual-TAP IDCODE - 读取Zynq双TAP ID
-    # 📷 SAMPLE - 捕获引脚状态
-    # ⚡ EXTEST - 驱动+捕获(安全模式/自定义)
-    # 💾 Export - 导出结果`
+    # 关键修复:
+    # - SAMPLE使用安全BSR预加载,防止改变FPGA IO状态
+    # - 采样后自动加载BYPASS指令,断开BSR恢复FPGA正常
+    # - 波形渲染器添加红色时间游标显示当前采样位置
+    # - TAP状态机正确跟踪EXIT1→UPDATE状态转换`
   }
 }
 

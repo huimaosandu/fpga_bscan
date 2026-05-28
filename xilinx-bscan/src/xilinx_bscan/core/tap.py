@@ -114,23 +114,58 @@ class TAPController:
     def goto_state(self, target: TAPState) -> None:
         """Transition to the specified TAP state.
 
-        Uses the optimal TMS sequence from the current state.
-        For simplicity, first goes to Run-Test/Idle or Test-Logic-Reset,
-        then takes the optimal path to the target state.
+        Handles common transitions efficiently, especially from
+        intermediate states like EXIT1_DR/EXIT1_IR.
         """
         if self._state == target:
             return
 
-        # Simple approach: go to Run-Test/Idle first, then to target
-        # This is not always optimal but is always correct
+        # Handle common intermediate states directly
+        if self._state == TAPState.EXIT1_DR:
+            if target == TAPState.UPDATE_DR:
+                self.shift_tms(1)  # EXIT1_DR -> UPDATE_DR
+                return
+            elif target == TAPState.PAUSE_DR:
+                self.shift_tms(0)  # EXIT1_DR -> PAUSE_DR
+                return
+            elif target == TAPState.RUN_TEST_IDLE:
+                self.shift_tms(1)  # EXIT1_DR -> UPDATE_DR
+                self.shift_tms(0)  # UPDATE_DR -> RUN_TEST_IDLE
+                return
 
-        # First, get to a known state
+        if self._state == TAPState.EXIT1_IR:
+            if target == TAPState.UPDATE_IR:
+                self.shift_tms(1)  # EXIT1_IR -> UPDATE_IR
+                return
+            elif target == TAPState.PAUSE_IR:
+                self.shift_tms(0)  # EXIT1_IR -> PAUSE_IR
+                return
+            elif target == TAPState.RUN_TEST_IDLE:
+                self.shift_tms(1)  # EXIT1_IR -> UPDATE_IR
+                self.shift_tms(0)  # UPDATE_IR -> RUN_TEST_IDLE
+                return
+
+        if self._state == TAPState.UPDATE_DR:
+            if target == TAPState.RUN_TEST_IDLE:
+                self.shift_tms(0)  # UPDATE_DR -> RUN_TEST_IDLE
+                return
+            elif target == TAPState.SELECT_DR_SCAN:
+                self.shift_tms(1)  # UPDATE_DR -> SELECT_DR_SCAN
+                return
+
+        if self._state == TAPState.UPDATE_IR:
+            if target == TAPState.RUN_TEST_IDLE:
+                self.shift_tms(0)  # UPDATE_IR -> RUN_TEST_IDLE
+                return
+            elif target == TAPState.SELECT_DR_SCAN:
+                self.shift_tms(1)  # UPDATE_IR -> SELECT_DR_SCAN
+                return
+
+        # For other states, go to a known state first
         if self._state not in (TAPState.RUN_TEST_IDLE, TAPState.TEST_LOGIC_RESET):
-            # Go to Test-Logic-Reset
             self.reset()
 
         if self._state == TAPState.TEST_LOGIC_RESET and target != TAPState.TEST_LOGIC_RESET:
-            # Go to Run-Test/Idle
             self.shift_tms(0)  # TLR -> Run-Test/Idle
 
         if self._state == target:
@@ -138,35 +173,32 @@ class TAPController:
 
         # Now from Run-Test/Idle, navigate to target
         if target == TAPState.RUN_TEST_IDLE:
-            return  # Already there
+            return
 
         if target == TAPState.TEST_LOGIC_RESET:
             self.reset()
             return
 
         if target == TAPState.SHIFT_DR:
-            tms_seq = [1, 0, 0]  # Idle -> Select-DR -> Capture-DR -> Shift-DR
+            tms_seq = [1, 0, 0]
         elif target == TAPState.SHIFT_IR:
-            tms_seq = [1, 1, 0, 0]  # Idle -> Select-DR -> Select-IR -> Capture-IR -> Shift-IR
+            tms_seq = [1, 1, 0, 0]
         elif target == TAPState.CAPTURE_DR:
-            tms_seq = [1, 0]  # Idle -> Select-DR -> Capture-DR
+            tms_seq = [1, 0]
         elif target == TAPState.CAPTURE_IR:
-            tms_seq = [1, 1, 0]  # Idle -> Select-DR -> Select-IR -> Capture-IR
+            tms_seq = [1, 1, 0]
         elif target == TAPState.UPDATE_DR:
-            # Need to go through Shift-DR -> Exit1-DR -> Update-DR
             tms_seq = [1, 0, 0, 1, 1]
         elif target == TAPState.UPDATE_IR:
-            # Need to go through Shift-IR -> Exit1-IR -> Update-IR
             tms_seq = [1, 1, 0, 0, 1, 1]
         elif target == TAPState.PAUSE_DR:
-            tms_seq = [1, 0, 0, 1, 0]  # -> Shift-DR -> Exit1-DR -> Pause-DR
+            tms_seq = [1, 0, 0, 1, 0]
         elif target == TAPState.PAUSE_IR:
-            tms_seq = [1, 1, 0, 0, 1, 0]  # -> Shift-IR -> Exit1-IR -> Pause-IR
+            tms_seq = [1, 1, 0, 0, 1, 0]
         else:
-            # Fallback: reset and navigate
             self.reset()
             if target != TAPState.TEST_LOGIC_RESET:
-                self.shift_tms(0)  # Go to Run-Test/Idle
+                self.shift_tms(0)
                 self.goto_state(target)
             return
 
