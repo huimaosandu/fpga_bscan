@@ -430,27 +430,22 @@ class JLinkAdapter(JTAGAdapter):
 
         # Configure J-Link for boundary scan mode:
         # Disable auto-target detection and CPU halt which would corrupt FPGA IOs.
-        # CRITICAL: SetErrorMode=2 suppresses all DLL error dialogs that would
-        # freeze the application. Without this, JTAG errors cause modal Windows
-        # dialogs that block the entire process.
-        try:
-            dll.JLINK_ExecCommand(b"SetErrorMode = 2")
-            logger.info("J-Link error mode set to silent (no dialogs).")
-        except Exception as e:
-            logger.warning(f"Could not set J-Link silent error mode: {e}")
+        #
+        # IMPORTANT: We must suppress J-Link DLL error dialogs, because they
+        # are modal Windows dialogs that freeze the entire application.
+        # Approach: Use Windows API SetErrorMode/SetThreadErrorMode to prevent
+        # the DLL from showing message boxes. The JLINK_ExecCommand("SetErrorMode")
+        # is NOT used because it causes access violations on older DLL versions
+        # (e.g. V4.10f), as discovered in testing.
+        self._suppress_dll_dialogs()
 
-        try:
-            dll.JLINK_ExecCommand(b"SilentUpdateFW")
-            logger.info("J-Link silent firmware update enabled.")
-        except Exception as e:
-            logger.debug(f"SilentUpdateFW: {e} (not critical)")
-
+        # Disable J-Link info windows (safe commands, supported by all versions)
         try:
             dll.JLINK_ExecCommand(b"DisableInfoWinFlash")
             dll.JLINK_ExecCommand(b"DisableInfoWinStop")
             dll.JLINK_ExecCommand(b"DisableInfoWinHW")
             dll.JLINK_ExecCommand(b"DisableInfoWinTiming")
-            logger.info("J-Link auto-detection windows disabled.")
+            logger.info("J-Link info windows disabled.")
         except Exception as e:
             logger.debug(f"ExecCommand disable info windows: {e} (not critical)")
 
@@ -476,6 +471,55 @@ class JLinkAdapter(JTAGAdapter):
 
         self._is_open = True
         logger.info(f"J-Link adapter opened: {self.name}")
+
+    @staticmethod
+    def _suppress_dll_dialogs() -> None:
+        """Suppress modal error dialogs from the J-Link DLL.
+
+        The J-Link DLL shows modal Windows message boxes on errors
+        (e.g., "JTAG communication error", "USB communication timed out!").
+        These dialogs block the entire process until the user clicks OK,
+        which makes the application appear frozen.
+
+        We use the Windows API SetThreadErrorMode() (or SetErrorMode() on
+        older Windows) to prevent the DLL from displaying message boxes.
+        This is safer than using JLINK_ExecCommand("SetErrorMode = 2")
+        which causes access violations on older DLL versions (V4.x).
+
+        Note: This only works on Windows. On other platforms, this is a no-op.
+        """
+        if sys.platform != "win32":
+            return
+
+        # SEM_FAILCRITICALERRORS (0x0001): The system does not display
+        # the critical-error-handler message box.
+        # SEM_NOGPFAULTERRORBOX (0x0002): The system does not display
+        # the Windows Error Reporting dialog.
+        # SEM_NOOPENFILEERRORBOX (0x8000): The system does not display
+        # a message box when it fails to find a file.
+        SEM_FAILCRITICALERRORS = 0x0001
+        SEM_NOGPFAULTERRORBOX = 0x0002
+        SEM_NOOPENFILEERRORBOX = 0x8000
+        flags = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
+
+        try:
+            # Try SetThreadErrorMode first (available on Windows 7+)
+            kernel32 = ctypes.windll.kernel32
+            old_mode = ctypes.c_uint()
+            result = kernel32.SetThreadErrorMode(flags, ctypes.byref(old_mode))
+            if result:
+                logger.info(f"Thread error mode set to suppress DLL dialogs (was: {old_mode.value:#x}).")
+                return
+        except Exception:
+            pass
+
+        try:
+            # Fallback: SetErrorMode (legacy, affects entire process)
+            kernel32 = ctypes.windll.kernel32
+            old_mode = kernel32.SetErrorMode(flags)
+            logger.info(f"Process error mode set to suppress DLL dialogs (was: {old_mode:#x}).")
+        except Exception as e:
+            logger.debug(f"Could not set Windows error mode: {e}")
 
     def _reset_tap(self) -> None:
         """Reset the TAP controller using TRST and manual TMS sequence.
